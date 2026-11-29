@@ -52,6 +52,16 @@ REALITY_ENC_FILE="${PERSIST_DIR}/reality_enc"
 REALITY_FLOW_FILE="${PERSIST_DIR}/reality_flow"
 REALITY_LINK_FILE="${PERSIST_DIR}/reality.link"
 
+# 统一读取函数：AUTO_UPDATE=1 时自动跳过交互直接沿用默认/已有配置
+read_tty() {
+    if [ "${AUTO_UPDATE:-0}" = "1" ]; then
+        eval "$1=\"\""
+        echo "[自动沿用]"
+    else
+        read -r "$1" < /dev/tty
+    fi
+}
+
 # 精准检测活跃进程（彻底排除 Z 状态的 <defunct> 僵尸进程干扰）
 is_alive() {
     ps -eo stat,comm 2>/dev/null | awk -v p="$1" '$1 !~ /Z/ && $2 == p {found=1} END {exit !found}'
@@ -75,6 +85,65 @@ url_encode() {
         -e 's/&/%26/g' \
         -e 's/?/%3F/g' \
         -e 's/#/%23/g'
+}
+
+# 读取真实可用内存 MB（KVM/OpenVZ/LXC/Docker 通吃，魔改容器读不到 cgroup 强制按最低档兜底）
+get_real_mem_mb() {
+    MEM_KB=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null)
+    if ! echo "$MEM_KB" | grep -qE '^[0-9]+$' || [ "$MEM_KB" -le 0 ]; then
+        printf "128"
+        return
+    fi
+    MEM_MB=$(( MEM_KB / 1024 ))
+
+    CG_BYTES=""
+    if [ -r /sys/fs/cgroup/memory.max ]; then
+        CG_BYTES=$(cat /sys/fs/cgroup/memory.max 2>/dev/null)
+    elif [ -r /sys/fs/cgroup/memory/memory.limit_in_bytes ]; then
+        CG_BYTES=$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null)
+    fi
+
+    if echo "$CG_BYTES" | grep -qE '^[0-9]+$' && [ "${#CG_BYTES}" -le 12 ]; then
+        CG_MB=$(( CG_BYTES / 1024 / 1024 ))
+        if [ "$CG_MB" -gt 0 ]; then
+            [ "$CG_MB" -lt "$MEM_MB" ] && MEM_MB="$CG_MB"
+            printf "%s" "$MEM_MB"
+            return
+        fi
+    fi
+
+    if [ -f /.dockerenv ] || \
+       ( [ -r /proc/1/environ ] && tr '\0' '\n' < /proc/1/environ 2>/dev/null | grep -qE '^container=(lxc|docker|podman)' ) || \
+       grep -qiE 'lxc|docker|kubepods|containerd' /proc/1/cgroup 2>/dev/null; then
+        printf "128"
+        return
+    fi
+
+    printf "%s" "$MEM_MB"
+}
+
+# 根据真实内存自动匹配三档策略（全档位保持 http2）
+detect_mem_profile() {
+    REAL_MEM_MB=$(get_real_mem_mb)
+    if [ "$REAL_MEM_MB" -le 256 ]; then
+        MEM_TIER="极小鸡 (≤256MB)"
+        HA_CONN="1"
+        CF_MEM="30MiB"
+        XRAY_MEM="35MiB"
+        GOGC_VAL="20"
+    elif [ "$REAL_MEM_MB" -le 512 ]; then
+        MEM_TIER="小内存 (257-512MB)"
+        HA_CONN="2"
+        CF_MEM="64MiB"
+        XRAY_MEM="80MiB"
+        GOGC_VAL="40"
+    else
+        MEM_TIER="标准机 (>512MB)"
+        HA_CONN="4"
+        CF_MEM="128MiB"
+        XRAY_MEM="256MiB"
+        GOGC_VAL="100"
+    fi
 }
 
 # 生成或复用本地自签证书（用于 Argo HTTPS + HTTP/2 回源）
@@ -121,7 +190,6 @@ load_obfs_conf() {
     [ -z "$XPADDING_METHOD" ] && XPADDING_METHOD="$DEFAULT_XPADDING_METHOD"
 }
 
-# 保存共享 Obfs 持久化配置（供安装脚本与 xr.sh 共用）
 save_obfs_conf() {
     cat << OBFS_EOF > "$OBFS_CONF_FILE"
 OBFS_ENABLE="${OBFS_ENABLE}"
@@ -180,9 +248,13 @@ get_public_ip() {
     printf "%s" "$PUB_IP"
 }
 
+detect_mem_profile
+
 echo "=================================================="
 echo "   argo-xhttp-Pure (Argo[H2自签+ECH] + SOCKS5[v4] + Reality[v4/v6])"
-echo "   内存固化: Xray(35MiB) / Cloudflare(30MiB) 无切片版"
+echo "   内存自适应: ${REAL_MEM_MB}MB -> ${MEM_TIER}"
+echo "   运行策略  : Xray(${XRAY_MEM}) / CF(${CF_MEM}) / GOGC=${GOGC_VAL} / HA=${HA_CONN}"
+[ "${AUTO_UPDATE:-0}" = "1" ] && echo "   当前模式  : ⚡ 一键静默更新模式 (全自动沿用已保存配置)"
 echo "=================================================="
 
 echo "=== 1. 检查系统环境与架构 ==="
@@ -315,7 +387,7 @@ if [ -n "$SAVED_UUID" ] && [ -n "$SAVED_PATH" ]; then
     echo "   UUID : ${SAVED_UUID}"
     echo "   Path : ${SAVED_PATH}"
     printf "直接回车沿用，或输入 n 重新随机生成 [Y/n]: "
-    read -r NEW_ID_CHOICE < /dev/tty
+    read_tty NEW_ID_CHOICE
     if [ "$NEW_ID_CHOICE" = "n" ] || [ "$NEW_ID_CHOICE" = "N" ]; then
         UUID=$(/usr/local/bin/xray uuid)
         XHTTP_PATH="/$(openssl rand -hex 6)"
@@ -340,50 +412,49 @@ ENCODED_PATH="%2F${RAND_STR}"
 DEF_ARGO_PORT="${SAVED_ARGO_PORT:-8080}"
 echo ""
 printf "请输入 Argo 本地回环端口 (直接回车默认 [${DEF_ARGO_PORT}]): "
-read -r IN_ARGO_PORT < /dev/tty
+read_tty IN_ARGO_PORT
 ARGO_PORT="${IN_ARGO_PORT:-$DEF_ARGO_PORT}"
 printf "%s" "$ARGO_PORT" > "$ARGO_PORT_FILE"
 
 DEFAULT_MODE="${SAVED_MODE:-1}"
 echo ""
 echo "请选择 Cloudflare Argo 隧道模式："
-echo " [1] 固定隧道 (绑定自有域名，支持 Token 或 JSON，可选 stream-one / packet-up)"
-echo " [2] 临时隧道 (免账号免域名，自动申请 trycloudflare.com，仅支持 packet-up)"
+echo "  [1] 固定隧道 (绑定自有域名，支持 Token 或 JSON，可选 stream-one / packet-up)"
+echo "  [2] 临时隧道 (免账号免域名，自动申请 trycloudflare.com，仅支持 packet-up)"
 printf "请输入序号 [1-2] (直接回车沿用默认 [${DEFAULT_MODE}]): "
-read -r INPUT_MODE < /dev/tty
+read_tty INPUT_MODE
 TUNNEL_MODE="${INPUT_MODE:-$DEFAULT_MODE}"
 printf "%s" "$TUNNEL_MODE" > "$MODE_FILE"
 
 if [ "$TUNNEL_MODE" = "2" ]; then
-# 防呆：临时隧道强制锁定 packet-up
-XHTTP_MODE="packet-up"
-printf "%s" "$XHTTP_MODE" > "$XHTTP_MODE_FILE"
-echo "ℹ️ 防呆提示：临时隧道受 Cloudflare 边缘限制不支持 stream-one，已自动锁定为 packet-up。"
+    XHTTP_MODE="packet-up"
+    printf "%s" "$XHTTP_MODE" > "$XHTTP_MODE_FILE"
+    echo "ℹ️  防呆提示：临时隧道受 Cloudflare 边缘限制不支持 stream-one，已自动锁定为 packet-up。"
 else
-DEF_XHTTP_MODE="${SAVED_XHTTP_MODE:-stream-one}"
-echo ""
-echo "请选择 Argo XHTTP 客户端传输模式 (服务端统一为 auto 全兼容)："
-echo " [1] stream-one (推荐，低延迟单连接双向流，需 H2 回源)"
-echo " [2] packet-up (高兼容，上行分包，同样支持 H2 回源)"
-printf "请输入序号 [1-2] (直接回车沿用默认 [${DEF_XHTTP_MODE}]): "
-read -r IN_XHTTP_MODE < /dev/tty
-case "$IN_XHTTP_MODE" in
-1) XHTTP_MODE="stream-one";;
-2) XHTTP_MODE="packet-up";;
-*) XHTTP_MODE="$DEF_XHTTP_MODE";;
-esac
-printf "%s" "$XHTTP_MODE" > "$XHTTP_MODE_FILE"
-echo "✅ 已选择 Argo XHTTP 模式: ${XHTTP_MODE}"
+    DEF_XHTTP_MODE="${SAVED_XHTTP_MODE:-stream-one}"
+    echo ""
+    echo "请选择 Argo XHTTP 客户端传输模式 (服务端统一为 auto 全兼容)："
+    echo "  [1] stream-one (推荐，低延迟单连接双向流，需 H2 回源)"
+    echo "  [2] packet-up  (高兼容，上行分包，同样支持 H2 回源)"
+    printf "请输入序号 [1-2] (直接回车沿用默认 [${DEF_XHTTP_MODE}]): "
+    read_tty IN_XHTTP_MODE
+    case "$IN_XHTTP_MODE" in
+        1) XHTTP_MODE="stream-one" ;;
+        2) XHTTP_MODE="packet-up" ;;
+        *) XHTTP_MODE="$DEF_XHTTP_MODE" ;;
+    esac
+    printf "%s" "$XHTTP_MODE" > "$XHTTP_MODE_FILE"
+    echo "✅ 已选择 Argo XHTTP 模式: ${XHTTP_MODE}"
 fi
 
-# ---------------- 4.3 固定隧道域名与 Token/JSON (HTTPS + H2 回源) ----------------
+# ---------------- 4.3 固定隧道域名与 Token/JSON (HTTPS + H2 回源 + 动态 HA) ----------------
 USING_CF_TOKEN="0"
 if [ "$TUNNEL_MODE" = "1" ]; then
 printf "💡 CF Tunnel 可自行前往 CF 官网设置 Token 及路由，或打开 \033[4;36mhttps://fscarmen.cloudflare.now.cc/\033[0m 获取 JSON Token\n"
 if [ -n "$SAVED_DOMAIN" ]; then
 echo "✅ 已锁定固定隧道域名: ${SAVED_DOMAIN}"
 printf "直接回车沿用 [${SAVED_DOMAIN}]，或输入新域名覆盖: "
-read -r INPUT_DOMAIN < /dev/tty
+read_tty INPUT_DOMAIN
 if [ -n "$INPUT_DOMAIN" ]; then
 CF_DOMAIN="$INPUT_DOMAIN"
 printf "%s" "$CF_DOMAIN" > "$DOMAIN_FILE"
@@ -402,7 +473,7 @@ if [ -n "$SAVED_TOKEN" ]; then
 TOK_PREVIEW=$(echo "$SAVED_TOKEN" | cut -c 1-28)
 echo "✅ 已锁定隧道凭证 (Token/JSON): ${TOK_PREVIEW}..."
 printf "直接回车沿用现有凭证，或粘贴新 Token / JSON 覆盖: "
-read -r INPUT_TOKEN < /dev/tty
+read_tty INPUT_TOKEN
 if [ -n "$INPUT_TOKEN" ]; then
 CF_TOKEN="$INPUT_TOKEN"
 printf "%s" "$CF_TOKEN" > "$TOKEN_FILE"
@@ -432,46 +503,55 @@ noTLSVerify: true
 http2Origin: true
 - service: http_status:404
 YAML
-CF_RUN_ARGS="tunnel --no-autoupdate --protocol http2 --ha-connections 1 --config ${PERSIST_DIR}/config.yml run"
+CF_RUN_ARGS="tunnel --no-autoupdate --protocol http2 --ha-connections ${HA_CONN} --config ${PERSIST_DIR}/config.yml run"
 else
 USING_CF_TOKEN="1"
 rm -f "${PERSIST_DIR}/config.yml" "${PERSIST_DIR}/tunnel.json"
-CF_RUN_ARGS="tunnel --no-autoupdate --protocol http2 --ha-connections 1 run --token ${CF_TOKEN}"
+CF_RUN_ARGS="tunnel --no-autoupdate --protocol http2 --ha-connections ${HA_CONN} run --token ${CF_TOKEN}"
 fi
 else
-echo "⚡ 已选择(自动启用 HTTPS + HTTP/2 回源)..."
+echo "⚡ 已选择【临时隧道】(自动启用 HTTPS + HTTP/2 回源, HA=${HA_CONN})..."
 rm -f /var/log/cloudflared.log "${PERSIST_DIR}/config.yml" "${PERSIST_DIR}/tunnel.json"
-CF_RUN_ARGS="tunnel --no-autoupdate --protocol http2 --ha-connections 1 --url https://127.0.0.1:${ARGO_PORT} --no-tls-verify --http2-origin --logfile /var/log/cloudflared.log"
+CF_RUN_ARGS="tunnel --no-autoupdate --protocol http2 --ha-connections ${HA_CONN} --url https://127.0.0.1:${ARGO_PORT} --no-tls-verify --http2-origin --logfile /var/log/cloudflared.log"
 fi
 
 # ---------------- 4.4 优选域名读取与写入 ----------------
 echo ""
 echo "请选择优选域名 / 客户端连接地址："
-echo "  [0] 不优选，直接使用隧道域名本身"
-echo "  [1] cloudflare.182682.xyz (推荐)"
-echo "  [2] cf.090227.xyz"
-echo "  [3] saas.sin.fan"
-echo "  [4] cf.0sm.com"
-echo "  [5] freeyx.cloudflare88.eu.org"
-echo "  [6] 手动输入自定义优选域名或 IP"
-printf "请输入序号 [0-6] (回车沿用默认 [${SAVED_ADDR:-cloudflare.182682.xyz}]): "
-read -r OPT_CHOICE < /dev/tty
+echo " [0] 不优选，直接使用隧道域名本身"
+echo " [1] cloudflare.182682.xyz (推荐)"
+echo " [2] cf.090227.xyz"
+echo " [3] saas.sin.fan"
+echo " [4] cf.0sm.com"
+echo " [5] freeyx.cloudflare88.eu.org"
+echo " [6] 手动输入自定义优选域名或 IP"
+if [ -f "$ADDR_FILE" ]; then
+DEF_ADDR_SHOW="${SAVED_ADDR:-不优选}"
+else
+DEF_ADDR_SHOW="cloudflare.182682.xyz"
+fi
+printf "请输入序号 [0-6] (回车沿用默认 [${DEF_ADDR_SHOW}]): "
+read_tty OPT_CHOICE
 
 case "$OPT_CHOICE" in
-    0) ADDR="" ;;
-    1) ADDR="cloudflare.182682.xyz" ;;
-    2) ADDR="cf.090227.xyz" ;;
-    3) ADDR="saas.sin.fan" ;;
-    4) ADDR="cf.0sm.com" ;;
-    5) ADDR="freeyx.cloudflare88.eu.org" ;;
-    6)
-        printf "请输入自定义优选域名或 IP: "
-        read -r CUSTOM_ADDR < /dev/tty
-        ADDR="$CUSTOM_ADDR"
-        ;;
-    *)
-        ADDR="${SAVED_ADDR:-cloudflare.182682.xyz}"
-        ;;
+0) ADDR="";;
+1) ADDR="cloudflare.182682.xyz";;
+2) ADDR="cf.090227.xyz";;
+3) ADDR="saas.sin.fan";;
+4) ADDR="cf.0sm.com";;
+5) ADDR="freeyx.cloudflare88.eu.org";;
+6)
+printf "请输入自定义优选域名或 IP: "
+read -r CUSTOM_ADDR < /dev/tty
+ADDR="$CUSTOM_ADDR"
+;;
+*)
+if [ -f "$ADDR_FILE" ]; then
+ADDR="$SAVED_ADDR"
+else
+ADDR="cloudflare.182682.xyz"
+fi
+;;
 esac
 printf "%s" "$ADDR" > "$ADDR_FILE"
 
@@ -489,7 +569,7 @@ if [ -n "$SAVED_DEC" ] && [ -n "$SAVED_ENC" ] && [ "$SAVED_DEC" != "none" ]; the
     echo "  [2] 重新生成新的 VLESS Encryption 密钥"
     echo "  [3] 关闭 VLESS Encryption (恢复为 none)"
     printf "请选择 [1-3] (直接回车保留当前): "
-    read -r ENC_ACTION < /dev/tty
+    read_tty ENC_ACTION
     case "$ENC_ACTION" in
         2) NEED_GEN_ENC="1" ;;
         3)
@@ -508,7 +588,7 @@ else
     echo "  [1] 关闭 (none，默认)"
     echo "  [2] 开启 VLESS Encryption (支持 xorpub / native / random)"
     printf "请选择 [1-2] (回车默认 [1]): "
-    read -r ENC_ENABLE_CHOICE < /dev/tty
+    read_tty ENC_ENABLE_CHOICE
     if [ "$ENC_ENABLE_CHOICE" = "2" ]; then
         NEED_GEN_ENC="1"
     fi
@@ -520,7 +600,7 @@ if [ "$NEED_GEN_ENC" = "1" ]; then
     echo "  [2] native (原始格式)"
     echo "  [3] random (全随机外观)"
     printf "请选择 [1-3] (回车默认 [1]): "
-    read -r ENC_STYLE_CHOICE < /dev/tty
+    read_tty ENC_STYLE_CHOICE
     case "$ENC_STYLE_CHOICE" in
         2) ENC_STYLE="native" ;;
         3) ENC_STYLE="random" ;;
@@ -545,7 +625,7 @@ if [ "$XRAY_DECRYPTION" != "none" ]; then
     if [ -n "$SAVED_FLOW" ]; then
         echo "✅ 已锁定 Flow 流控: ${SAVED_FLOW}"
         printf "直接回车沿用 [${SAVED_FLOW}]，或输入 n 关闭 Flow [Y/n]: "
-        read -r FLOW_KEEP < /dev/tty
+        read_tty FLOW_KEEP
         if [ "$FLOW_KEEP" = "n" ] || [ "$FLOW_KEEP" = "N" ]; then
             XRAY_FLOW=""
         else
@@ -556,7 +636,7 @@ if [ "$XRAY_DECRYPTION" != "none" ]; then
         echo "  [1] 不开启 (留空，默认)"
         echo "  [2] 开启 xtls-rprx-vision"
         printf "请选择 [1-2] (回车默认 [1]): "
-        read -r FLOW_CHOICE < /dev/tty
+        read_tty FLOW_CHOICE
         if [ "$FLOW_CHOICE" = "2" ]; then
             XRAY_FLOW="xtls-rprx-vision"
         else
@@ -581,7 +661,7 @@ echo "  [6] 开启 - Cloudflare DoH (cloudflare-ech.com+https://1.1.1.1/dns-quer
 echo "  [7] 开启 - 自定义 ECH 配置字符串"
 echo "  [8] 关闭 ECH"
 printf "请选择 [1-8] (直接回车默认 [1]): "
-read -r ECH_CHOICE < /dev/tty
+read_tty ECH_CHOICE
 case "$ECH_CHOICE" in
     2) ECH_ENABLE="1"; ECH_CONFIG="cloudflare-ech.com+https://223.5.5.5/dns-query" ;;
     3) ECH_ENABLE="1"; ECH_CONFIG="cloudflare-ech.com+https://doh.pub/dns-query" ;;
@@ -615,60 +695,64 @@ else
     CUR_OBFS_DETAIL="${XPADDING_PLACEMENT} / header=${XPADDING_HEADER} / ${XPADDING_METHOD} / bytes=${XPADDING_BYTES}"
 fi
 echo "当前已保存 Obfs 参数: ${CUR_OBFS_DETAIL} (上次状态: $([ "$OBFS_ENABLE" = "1" ] && echo "开启" || echo "关闭"))"
-echo "请选择 Argo XPadding Obfs 选项："
-echo "  [1] 开启并使用已有配置 (默认)"
-echo "  [2] 开启并恢复默认参数 (${DEFAULT_XPADDING_PLACEMENT} / ${DEFAULT_XPADDING_HEADER} / ${DEFAULT_XPADDING_METHOD})"
-echo "  [3] 开启并使用自定义修改参数"
-echo "  [4] 关闭 Obfs (恢复默认 xPaddingBytes + maxConcurrency: 2-4)"
-printf "请选择 [1-4] (直接回车默认 [1]): "
-read -r OBFS_MENU_CHOICE < /dev/tty
-OBFS_MENU_CHOICE="${OBFS_MENU_CHOICE:-1}"
+if [ "${AUTO_UPDATE:-0}" = "1" ]; then
+    echo "✅ [自动沿用] 保持当前 Obfs 配置。"
+else
+    echo "请选择 Argo XPadding Obfs 选项："
+    echo "  [1] 开启并使用已有配置 (默认)"
+    echo "  [2] 开启并恢复默认参数 (${DEFAULT_XPADDING_PLACEMENT} / ${DEFAULT_XPADDING_HEADER} / ${DEFAULT_XPADDING_METHOD})"
+    echo "  [3] 开启并使用自定义修改参数"
+    echo "  [4] 关闭 Obfs (恢复默认 xPaddingBytes + maxConcurrency: 2-4)"
+    printf "请选择 [1-4] (直接回车默认 [1]): "
+    read -r OBFS_MENU_CHOICE < /dev/tty
+    OBFS_MENU_CHOICE="${OBFS_MENU_CHOICE:-1}"
 
-case "$OBFS_MENU_CHOICE" in
-    2)
-        OBFS_ENABLE="1"
-        XPADDING_BYTES="$DEFAULT_XPADDING_BYTES"
-        XPADDING_PLACEMENT="$DEFAULT_XPADDING_PLACEMENT"
-        XPADDING_HEADER="$DEFAULT_XPADDING_HEADER"
-        XPADDING_KEY="$DEFAULT_XPADDING_KEY"
-        XPADDING_METHOD="$DEFAULT_XPADDING_METHOD"
-        echo "✅ 已开启 Obfs 并恢复为默认参数。"
-        ;;
-    3)
-        OBFS_ENABLE="1"
-        printf "请输入 xPaddingBytes (直接回车沿用 [${XPADDING_BYTES}]): "
-        read -r IN_OBFS_BYTES < /dev/tty
-        [ -n "$IN_OBFS_BYTES" ] && XPADDING_BYTES="$IN_OBFS_BYTES"
+    case "$OBFS_MENU_CHOICE" in
+        2)
+            OBFS_ENABLE="1"
+            XPADDING_BYTES="$DEFAULT_XPADDING_BYTES"
+            XPADDING_PLACEMENT="$DEFAULT_XPADDING_PLACEMENT"
+            XPADDING_HEADER="$DEFAULT_XPADDING_HEADER"
+            XPADDING_KEY="$DEFAULT_XPADDING_KEY"
+            XPADDING_METHOD="$DEFAULT_XPADDING_METHOD"
+            echo "✅ 已开启 Obfs 并恢复为默认参数。"
+            ;;
+        3)
+            OBFS_ENABLE="1"
+            printf "请输入 xPaddingBytes (直接回车沿用 [${XPADDING_BYTES}]): "
+            read -r IN_OBFS_BYTES < /dev/tty
+            [ -n "$IN_OBFS_BYTES" ] && XPADDING_BYTES="$IN_OBFS_BYTES"
 
-        printf "请输入 xPaddingPlacement [header/cookie/query] (直接回车沿用 [${XPADDING_PLACEMENT}]): "
-        read -r IN_OBFS_PLACE < /dev/tty
-        [ -n "$IN_OBFS_PLACE" ] && XPADDING_PLACEMENT="$IN_OBFS_PLACE"
+            printf "请输入 xPaddingPlacement [header/cookie/query] (直接回车沿用 [${XPADDING_PLACEMENT}]): "
+            read -r IN_OBFS_PLACE < /dev/tty
+            [ -n "$IN_OBFS_PLACE" ] && XPADDING_PLACEMENT="$IN_OBFS_PLACE"
 
-        if [ "$XPADDING_PLACEMENT" = "cookie" ] || [ "$XPADDING_PLACEMENT" = "query" ]; then
-            printf "请输入 xPaddingKey (直接回车沿用 [${XPADDING_KEY}]): "
-            read -r IN_OBFS_KEY < /dev/tty
-            [ -n "$IN_OBFS_KEY" ] && XPADDING_KEY="$IN_OBFS_KEY"
-        else
-            printf "请输入 xPaddingHeader (直接回车沿用 [${XPADDING_HEADER}]): "
-            read -r IN_OBFS_HDR < /dev/tty
-            [ -n "$IN_OBFS_HDR" ] && XPADDING_HEADER="$IN_OBFS_HDR"
-        fi
+            if [ "$XPADDING_PLACEMENT" = "cookie" ] || [ "$XPADDING_PLACEMENT" = "query" ]; then
+                printf "请输入 xPaddingKey (直接回车沿用 [${XPADDING_KEY}]): "
+                read -r IN_OBFS_KEY < /dev/tty
+                [ -n "$IN_OBFS_KEY" ] && XPADDING_KEY="$IN_OBFS_KEY"
+            else
+                printf "请输入 xPaddingHeader (直接回车沿用 [${XPADDING_HEADER}]): "
+                read -r IN_OBFS_HDR < /dev/tty
+                [ -n "$IN_OBFS_HDR" ] && XPADDING_HEADER="$IN_OBFS_HDR"
+            fi
 
-        printf "请输入 xPaddingMethod [tokenish/repeat-x] (直接回车沿用 [${XPADDING_METHOD}]): "
-        read -r IN_OBFS_METH < /dev/tty
-        [ -n "$IN_OBFS_METH" ] && XPADDING_METHOD="$IN_OBFS_METH"
+            printf "请输入 xPaddingMethod [tokenish/repeat-x] (直接回车沿用 [${XPADDING_METHOD}]): "
+            read -r IN_OBFS_METH < /dev/tty
+            [ -n "$IN_OBFS_METH" ] && XPADDING_METHOD="$IN_OBFS_METH"
 
-        echo "✅ 已开启 Obfs 并应用自定义参数。"
-        ;;
-    4)
-        OBFS_ENABLE="0"
-        echo "🔄 已关闭 Argo XPadding Obfs。"
-        ;;
-    *)
-        OBFS_ENABLE="1"
-        echo "✅ 已开启 Obfs 并沿用已有配置。"
-        ;;
-esac
+            echo "✅ 已开启 Obfs 并应用自定义参数。"
+            ;;
+        4)
+            OBFS_ENABLE="0"
+            echo "🔄 已关闭 Argo XPadding Obfs。"
+            ;;
+        *)
+            OBFS_ENABLE="1"
+            echo "✅ 已开启 Obfs 并沿用已有配置。"
+            ;;
+    esac
+fi
 save_obfs_conf
 
 if [ "$OBFS_ENABLE" = "1" ]; then
@@ -714,7 +798,7 @@ DEFAULT_SOCKS_EN="${SAVED_SOCKS_EN:-0}"
 if [ "$DEFAULT_SOCKS_EN" = "1" ]; then
     echo "当前已启用 SOCKS5 (端口: ${SAVED_SOCKS_PORT}，用户: ${SAVED_SOCKS_USER})"
     printf "是否继续启用 SOCKS5？[Y/n] (直接回车保持启用): "
-    read -r SOCKS_CHOICE < /dev/tty
+    read_tty SOCKS_CHOICE
     if [ "$SOCKS_CHOICE" = "n" ] || [ "$SOCKS_CHOICE" = "N" ]; then
         SOCKS_ENABLE="0"
     else
@@ -722,7 +806,7 @@ if [ "$DEFAULT_SOCKS_EN" = "1" ]; then
     fi
 else
     printf "是否开启 SOCKS5 入站代理？[y/N] (直接回车关闭): "
-    read -r SOCKS_CHOICE < /dev/tty
+    read_tty SOCKS_CHOICE
     if [ "$SOCKS_CHOICE" = "y" ] || [ "$SOCKS_CHOICE" = "Y" ]; then
         SOCKS_ENABLE="1"
     else
@@ -734,7 +818,7 @@ printf "%s" "$SOCKS_ENABLE" > "$SOCKS_EN_FILE"
 if [ "$SOCKS_ENABLE" = "1" ]; then
     if [ -n "$SAVED_SOCKS_PORT" ]; then
         printf "请输入 SOCKS5 监听端口 (直接回车沿用 [${SAVED_SOCKS_PORT}]): "
-        read -r IN_S_PORT < /dev/tty
+        read_tty IN_S_PORT
         SOCKS_PORT="${IN_S_PORT:-$SAVED_SOCKS_PORT}"
     else
         SOCKS_PORT=""
@@ -746,7 +830,7 @@ if [ "$SOCKS_ENABLE" = "1" ]; then
 
     if [ -n "$SAVED_SOCKS_USER" ]; then
         printf "请输入 SOCKS5 用户名 (直接回车沿用 [${SAVED_SOCKS_USER}]): "
-        read -r IN_S_USER < /dev/tty
+        read_tty IN_S_USER
         SOCKS_USER="${IN_S_USER:-$SAVED_SOCKS_USER}"
     else
         SOCKS_USER=""
@@ -758,7 +842,7 @@ if [ "$SOCKS_ENABLE" = "1" ]; then
 
     if [ -n "$SAVED_SOCKS_PASS" ]; then
         printf "请输入 SOCKS5 密码 (直接回车沿用已保存密码): "
-        read -r IN_S_PASS < /dev/tty
+        read_tty IN_S_PASS
         SOCKS_PASS="${IN_S_PASS:-$SAVED_SOCKS_PASS}"
     else
         SOCKS_PASS=""
@@ -781,7 +865,7 @@ DEFAULT_REALITY_EN="${SAVED_REALITY_EN:-0}"
 if [ "$DEFAULT_REALITY_EN" = "1" ]; then
     echo "当前已启用 XHTTP-ENC-Reality (端口: ${SAVED_REALITY_PORT:-8443}，SNI: ${SAVED_REALITY_SNI:-www.microsoft.com})"
     printf "是否继续启用 XHTTP-ENC-Reality？[Y/n] (直接回车保持启用): "
-    read -r REALITY_CHOICE < /dev/tty
+    read_tty REALITY_CHOICE
     if [ "$REALITY_CHOICE" = "n" ] || [ "$REALITY_CHOICE" = "N" ]; then
         REALITY_ENABLE="0"
     else
@@ -789,7 +873,7 @@ if [ "$DEFAULT_REALITY_EN" = "1" ]; then
     fi
 else
     printf "是否开启 XHTTP + ENC + Reality 直连节点 (与 Argo 共用 UUID/Path)？[y/N] (直接回车关闭): "
-    read -r REALITY_CHOICE < /dev/tty
+    read_tty REALITY_CHOICE
     if [ "$REALITY_CHOICE" = "y" ] || [ "$REALITY_CHOICE" = "Y" ]; then
         REALITY_ENABLE="1"
     else
@@ -801,12 +885,12 @@ printf "%s" "$REALITY_ENABLE" > "$REALITY_EN_FILE"
 if [ "$REALITY_ENABLE" = "1" ]; then
     DEF_R_PORT="${SAVED_REALITY_PORT:-8443}"
     printf "请输入 Reality 监听端口 (直接回车默认 [${DEF_R_PORT}]): "
-    read -r IN_R_PORT < /dev/tty
+    read_tty IN_R_PORT
     REALITY_PORT="${IN_R_PORT:-$DEF_R_PORT}"
 
     DEF_R_SNI="${SAVED_REALITY_SNI:-www.microsoft.com}"
     printf "请输入 Reality 伪装域名 SNI (直接回车默认 [${DEF_R_SNI}]): "
-    read -r IN_R_SNI < /dev/tty
+    read_tty IN_R_SNI
     REALITY_SNI="${IN_R_SNI:-$DEF_R_SNI}"
 
     if [ -n "$SAVED_REALITY_PRIV" ] && [ -n "$SAVED_REALITY_PUB" ] && [ -n "$SAVED_REALITY_SID" ]; then
@@ -833,7 +917,7 @@ if [ "$REALITY_ENABLE" = "1" ]; then
         echo "  [3] random"
         echo "  [4] none (不开启 ENC，仅纯 Reality)"
         printf "请选择 [1-4] (回车默认 [1]): "
-        read -r R_ENC_CHOICE < /dev/tty
+        read_tty R_ENC_CHOICE
         case "$R_ENC_CHOICE" in
             4)
                 REALITY_DEC="none"
@@ -856,12 +940,11 @@ if [ "$REALITY_ENABLE" = "1" ]; then
         fi
     fi
 
-    # Reality Flow 配置（仅在开启 VLESS Encryption 时允许配置 Vision，否则自动跳过）
     if [ "$REALITY_DEC" != "none" ]; then
         if [ -n "$SAVED_REALITY_FLOW" ]; then
             echo "✅ 已锁定 Reality Flow 流控: ${SAVED_REALITY_FLOW}"
             printf "直接回车沿用 [${SAVED_REALITY_FLOW}]，或输入 n 关闭 Flow [Y/n]: "
-            read -r R_FLOW_KEEP < /dev/tty
+            read_tty R_FLOW_KEEP
             if [ "$R_FLOW_KEEP" = "n" ] || [ "$R_FLOW_KEEP" = "N" ]; then
                 REALITY_FLOW=""
             else
@@ -872,7 +955,7 @@ if [ "$REALITY_ENABLE" = "1" ]; then
             echo "  [1] 不开启 (留空，默认)"
             echo "  [2] 开启 xtls-rprx-vision"
             printf "请选择 [1-2] (回车默认 [1]): "
-            read -r R_FLOW_CHOICE < /dev/tty
+            read_tty R_FLOW_CHOICE
             if [ "$R_FLOW_CHOICE" = "2" ]; then
                 REALITY_FLOW="xtls-rprx-vision"
             else
@@ -1043,27 +1126,27 @@ ${CLIENT_JSON}
 }
 JSON
 
-echo "=== 6. 彻底清理旧进程并启动服务 (35M/30M + GOGC=20) ==="
+echo "=== 6. 彻底清理旧进程并启动服务 (${XRAY_MEM}/${CF_MEM} + GOGC=${GOGC_VAL} + HA=${HA_CONN}) ==="
 
 if command -v rc-service >/dev/null 2>&1; then
-mkdir -p /run/openrc
-touch /run/openrc/softlevel
-rc-service cloudflared stop >/dev/null 2>&1 || true
-rc-service xray stop >/dev/null 2>&1 || true
-rc-service cloudflared zap >/dev/null 2>&1 || true
-rc-service xray zap >/dev/null 2>&1 || true
+    mkdir -p /run/openrc
+    touch /run/openrc/softlevel
+    rc-service cloudflared stop >/dev/null 2>&1 || true
+    rc-service xray stop >/dev/null 2>&1 || true
+    rc-service cloudflared zap >/dev/null 2>&1 || true
+    rc-service xray zap >/dev/null 2>&1 || true
 fi
 if command -v systemctl >/dev/null 2>&1; then
-systemctl stop cloudflared xray >/dev/null 2>&1 || true
+    systemctl stop cloudflared xray >/dev/null 2>&1 || true
 fi
 killall -9 cloudflared xray >/dev/null 2>&1 || true
 rm -f /run/xray.pid /run/cloudflared.pid /run/openrc/started/xray /run/openrc/started/cloudflared
 
 if [ "$OS" = "alpine" ] && command -v rc-service >/dev/null 2>&1; then
-mkdir -p /run/openrc
-touch /run/openrc/softlevel
+    mkdir -p /run/openrc
+    touch /run/openrc/softlevel
 
-cat << 'OPENRC_XRAY' > /etc/init.d/xray
+    cat << OPENRC_XRAY > /etc/init.d/xray
 #!/sbin/openrc-run
 name="xray"
 command="/usr/local/bin/xray"
@@ -1072,14 +1155,14 @@ command_background="yes"
 pidfile="/run/xray.pid"
 rc_ulimit="-n 65535"
 
-export GOMEMLIMIT=35MiB
-export GOGC=20
+export GOMEMLIMIT=${XRAY_MEM}
+export GOGC=${GOGC_VAL}
 
-depend() { need net;}
+depend() { need net; }
 OPENRC_XRAY
-chmod +x /etc/init.d/xray
+    chmod +x /etc/init.d/xray
 
-cat << OPENRC_CF > /etc/init.d/cloudflared
+    cat << OPENRC_CF > /etc/init.d/cloudflared
 #!/sbin/openrc-run
 name="cloudflared"
 command="${CF_BIN}"
@@ -1088,21 +1171,21 @@ command_background="yes"
 pidfile="/run/cloudflared.pid"
 rc_ulimit="-n 65535"
 
-export GOMEMLIMIT=30MiB
-export GOGC=20
+export GOMEMLIMIT=${CF_MEM}
+export GOGC=${GOGC_VAL}
 
-depend() { need net;}
+depend() { need net; }
 OPENRC_CF
-chmod +x /etc/init.d/cloudflared
+    chmod +x /etc/init.d/cloudflared
 
-rc-update add xray default >/dev/null 2>&1 || true
-rc-update add cloudflared default >/dev/null 2>&1 || true
-rc-service xray start >/dev/null 2>&1 || true
-sleep 1
-rc-service cloudflared start >/dev/null 2>&1 || true
+    rc-update add xray default >/dev/null 2>&1 || true
+    rc-update add cloudflared default >/dev/null 2>&1 || true
+    rc-service xray start >/dev/null 2>&1 || true
+    sleep 1
+    rc-service cloudflared start >/dev/null 2>&1 || true
 
 elif command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-cat << 'SYS_XRAY' > /etc/systemd/system/xray.service
+    cat << SYS_XRAY > /etc/systemd/system/xray.service
 [Unit]
 Description=Xray Local & Direct Service
 After=network.target
@@ -1110,8 +1193,8 @@ After=network.target
 [Service]
 Type=simple
 LimitNOFILE=65535
-Environment="GOMEMLIMIT=35MiB"
-Environment="GOGC=20"
+Environment="GOMEMLIMIT=${XRAY_MEM}"
+Environment="GOGC=${GOGC_VAL}"
 ExecStart=/usr/local/bin/xray run -c /usr/local/etc/xray/config.json
 Restart=on-failure
 RestartSec=3
@@ -1120,16 +1203,16 @@ RestartSec=3
 WantedBy=multi-user.target
 SYS_XRAY
 
-cat << SYS_CF > /etc/systemd/system/cloudflared.service
+    cat << SYS_CF > /etc/systemd/system/cloudflared.service
 [Unit]
-Description=Cloudflare Argo Tunnel (Lite Single-Connection)
+Description=Cloudflare Argo Tunnel (Adaptive HA=${HA_CONN})
 After=network.target
 
 [Service]
 Type=simple
 LimitNOFILE=65535
-Environment="GOMEMLIMIT=30MiB"
-Environment="GOGC=20"
+Environment="GOMEMLIMIT=${CF_MEM}"
+Environment="GOGC=${GOGC_VAL}"
 ExecStart=${CF_BIN} ${CF_RUN_ARGS}
 Restart=on-failure
 RestartSec=5
@@ -1138,26 +1221,26 @@ RestartSec=5
 WantedBy=multi-user.target
 SYS_CF
 
-systemctl daemon-reload
-systemctl enable xray cloudflared >/dev/null 2>&1 || true
-systemctl start xray >/dev/null 2>&1 || true
-sleep 1
-systemctl start cloudflared >/dev/null 2>&1 || true
+    systemctl daemon-reload
+    systemctl enable xray cloudflared >/dev/null 2>&1 || true
+    systemctl start xray >/dev/null 2>&1 || true
+    sleep 1
+    systemctl start cloudflared >/dev/null 2>&1 || true
 fi
 
 sleep 2
 if ! is_alive "xray"; then
-GOMEMLIMIT=35MiB GOGC=20 nohup /usr/local/bin/xray run -c "${XRAY_CONF_DIR}/config.json" >/dev/null 2>&1 &
+    GOMEMLIMIT="${XRAY_MEM}" GOGC="${GOGC_VAL}" nohup /usr/local/bin/xray run -c "${XRAY_CONF_DIR}/config.json" >/dev/null 2>&1 &
 fi
 if ! is_alive "cloudflared"; then
-GOMEMLIMIT=30MiB GOGC=20 nohup ${CF_BIN} ${CF_RUN_ARGS} >/dev/null 2>&1 &
+    GOMEMLIMIT="${CF_MEM}" GOGC="${GOGC_VAL}" nohup ${CF_BIN} ${CF_RUN_ARGS} >/dev/null 2>&1 &
 fi
 
 sleep 2
 if is_alive "xray" && is_alive "cloudflared"; then
-echo "✅ Xray 与 cloudflared 均已成功启动并运行！"
+    echo "✅ Xray 与 cloudflared 均已成功启动并运行！"
 else
-echo "⚠️ 警告：部分进程未能正常启动，请执行 ps aux 检查！"
+    echo "⚠️ 警告：部分进程未能正常启动，请执行 ps aux 检查！"
 fi
 
 if [ "$TUNNEL_MODE" = "2" ]; then
@@ -1211,10 +1294,11 @@ ENC_STATUS="none"
 
 echo ""
 echo "=================================================="
-echo "✅ argo-xhttp-Pure (自签H2回源 + ECH 版) 部署完成！"
+echo "✅ argo-xhttp-Pure (自签H2回源 + ECH + 自适应内存版) 部署完成！"
 echo "=================================================="
 echo "固定配置目录: /etc/argo-xhttp/"
-echo "内存与GC策略: Xray(35M) / Cloudflare(30M), GOGC=20"
+echo "内存自适应档位: ${REAL_MEM_MB}MB -> ${MEM_TIER}"
+echo "内存与隧道策略: Xray(${XRAY_MEM}) / CF(${CF_MEM}), GOGC=${GOGC_VAL}, HA=${HA_CONN}"
 echo "共用 UUID: ${UUID}"
 echo "共用 Path: ${XHTTP_PATH}"
 echo "--------------------------------------------------"
@@ -1226,10 +1310,16 @@ echo "ECH 配置: ${ECH_STATUS}"
 echo "Encryption (enc): ${ENC_STATUS}"
 echo "Flow (流控): ${XRAY_FLOW:-none}"
 echo "XPadding Obfs: ${OBFS_STATUS}"
+echo ""
+printf "\033[1;33m⚠️ 回源设置提醒：\033[0m\n"
 if [ "$USING_CF_TOKEN" = "1" ]; then
-printf "\033[1;33m⚠️ Token 托管提示：请务必在 CF Zero Trust 后台将 Service 设为 HTTPS (127.0.0.1:${ARGO_PORT})，并在 TLS 设置中开启 [No TLS Verify] 与 [HTTP2 connection]！\033[0m\n"
+printf "\033[1;33m • 当前为，请务必在 CF Zero Trust 后台将 Service 设为 HTTPS (127.0.0.1:${ARGO_PORT})，并在 TLS 设置中开启 [No TLS Verify] 与 [HTTP2 connection]！\033[0m\n"
+elif [ "$TUNNEL_MODE" = "1" ]; then
+printf "\033[1;33m • 当前为，已自动写入 config.yml：HTTPS (127.0.0.1:${ARGO_PORT}) + noTLSVerify + http2Origin 回源。\033[0m\n"
+else
+printf "\033[1;33m • 当前为，已自动启用启动参数：HTTPS (127.0.0.1:${ARGO_PORT}) + --no-tls-verify + --http2-origin 回源。\033[0m\n"
 fi
-printf "\033[1;33m⚠️ 重要提示：如果您更改了模式、ECH 或 Obfs 选项，必须重新导入下方节点链接才能生效！\033[0m\n"
+printf "\033[1;33m • 如更改了模式、ECH 或 Obfs，请务必重新导入下方节点链接！\033[0m\n"
 echo ""
 echo "${VLESS_LINK}"
 
