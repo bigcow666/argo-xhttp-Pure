@@ -31,7 +31,7 @@ wget -qO- https://raw.githubusercontent.com/bigcow666/argo-xhttp-Pure/main/xr.sh
 
 Argo 回源固定为 **HTTPS（本地自签证书）+ HTTP/2**，按隧道方式分三种情况：
 
-- **Token 托管**（在 CF Zero Trust 后台创建隧道、脚本只填 Token）：需在后台 **Networks -> Tunnels -> Public Hostname** 中手动设置：**Service Type** 选择 `HTTPS`，**URL** 填写 `127.0.0.1:8080`（与安装时的 Argo 本地端口一致），并在 **TLS 设置**中开启 **No TLS Verify** 与 **HTTP2 connection**。⚠️ 不要再选 HTTP 明文回源，否则连不上。
+- **Token 托管**（在 CF Zero Trust 后台创建隧道、脚本只填 Token）：需在后台 **Networks -> Tunnels -> Public Hostname** 中手动设置：**Service** 直接输入 `https://127.0.0.1:8080`（端口与安装时的 Argo 本地端口一致），并在 **TLS 设置**中开启 **No TLS Verify** 与 **HTTP2 connection**。⚠️ 不要填成 `http://` 明文回源，否则连不上。
 - **JSON 固定隧道**（粘贴 JSON 凭证）：脚本自动生成 `config.yml`（HTTPS 回源 + `noTLSVerify` + `http2Origin`），后台无需任何设置。
 - **临时隧道**（trycloudflare.com）：启动参数已自动带 `--no-tls-verify` 与 `--http2-origin`，无需任何设置。
 
@@ -132,3 +132,35 @@ Argo 回源固定为 **HTTPS（本地自签证书）+ HTTP/2**，按隧道方式
 | `hMaxRequestTimes` | 一条管道传输多少次请求后主动关闭；手机网络建议适度偏低，防止切屏假死。 |
 | `hMaxReusableSecs` | 一条管道最长存活时间（秒）；手机网络建议适度偏低，防止切屏假死。 |
 | `hKeepAlivePeriod` | 心跳保活间隔（秒）；过 CF 时仅能保活「客户端 ↔ CF 边缘节点」段。 |
+
+---
+
+**已安装 3x-ui 的情况下**，不用一键脚本，可用下面命令手动搭建：
+
+#XHTTP #Argo #3xui #手动搭建
+### 1. 自签证书
+```bash
+openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+  -keyout /etc/xray_argo.key -out /etc/xray_argo.crt -days 36500 -subj "/CN=localhost" && chmod 600 /etc/xray_argo.key
+```
+### 2. 安装/配置 CF 服务
+```bash
+command -v cloudflared >/dev/null || { A=$(uname -m); A=${A/x86_64/amd64}; A=${A/aarch64/arm64}; curl -fL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${A}" -o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared; }
+F="/etc/cf-argo/token"; mkdir -p /etc/cf-argo && chmod 700 /etc/cf-argo
+printf "Token(回车沿用): "; read -r T </dev/tty
+[ -n "$T" ] && printf '%s' "$T" > "$F" && chmod 600 "$F"
+TOKEN="$(tr -d '[:space:]' < "$F" 2>/dev/null)"; [ -z "$TOKEN" ] && exit 1
+cloudflared service uninstall 2>/dev/null || true
+cloudflared --protocol http2 service install "$TOKEN"
+```
+### 3. 3x-ui
+* **VLESS**：`127.0.0.1:8080`
+* **xhttp**：Mode `auto`，Path 自定义，Host 填隧道域名或留空
+* **TLS**：ALPN `h2,http/1.1`，SNI 填隧道域名，公钥 `/etc/xray_argo.crt`，私钥 `/etc/xray_argo.key`
+### 4. CF 后台
+* **路由**：隧道域名 → 协议 `https`，地址 `127.0.0.1:8080`
+* **TLS**：开 `No TLS Verify` + `HTTP2 connection`
+### 5. 客户端
+* 地址改优选 IP/域名，端口 `443`，TLS，SNI 填隧道域名
+* Mode：`packet-up` 或 `stream-one`
+* ECH（可选）：`cloudflare-ech.com+https://223.5.5.5/dns-query`
