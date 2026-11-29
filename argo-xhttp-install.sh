@@ -336,7 +336,7 @@ fi
 RAND_STR=$(echo "$XHTTP_PATH" | sed 's/^\///')
 ENCODED_PATH="%2F${RAND_STR}"
 
-# ---------------- 4.2 Argo 本地回环端口、XHTTP 模式与隧道模式 ----------------
+# ---------------- 4.2 Argo 本地回环端口、隧道模式与 XHTTP 模式（含防呆） ----------------
 DEF_ARGO_PORT="${SAVED_ARGO_PORT:-8080}"
 echo ""
 printf "请输入 Argo 本地回环端口 (直接回车默认 [${DEF_ARGO_PORT}]): "
@@ -344,6 +344,22 @@ read -r IN_ARGO_PORT < /dev/tty
 ARGO_PORT="${IN_ARGO_PORT:-$DEF_ARGO_PORT}"
 printf "%s" "$ARGO_PORT" > "$ARGO_PORT_FILE"
 
+DEFAULT_MODE="${SAVED_MODE:-1}"
+echo ""
+echo "请选择 Cloudflare Argo 隧道模式："
+echo " [1] 固定隧道 (绑定自有域名，支持 Token 或 JSON，可选 stream-one / packet-up)"
+echo " [2] 临时隧道 (免账号免域名，自动申请 trycloudflare.com，仅支持 packet-up)"
+printf "请输入序号 [1-2] (直接回车沿用默认 [${DEFAULT_MODE}]): "
+read -r INPUT_MODE < /dev/tty
+TUNNEL_MODE="${INPUT_MODE:-$DEFAULT_MODE}"
+printf "%s" "$TUNNEL_MODE" > "$MODE_FILE"
+
+if [ "$TUNNEL_MODE" = "2" ]; then
+# 防呆：临时隧道强制锁定 packet-up
+XHTTP_MODE="packet-up"
+printf "%s" "$XHTTP_MODE" > "$XHTTP_MODE_FILE"
+echo "ℹ️ 防呆提示：临时隧道受 Cloudflare 边缘限制不支持 stream-one，已自动锁定为 packet-up。"
+else
 DEF_XHTTP_MODE="${SAVED_XHTTP_MODE:-stream-one}"
 echo ""
 echo "请选择 Argo XHTTP 客户端传输模式 (服务端统一为 auto 全兼容)："
@@ -358,16 +374,7 @@ case "$IN_XHTTP_MODE" in
 esac
 printf "%s" "$XHTTP_MODE" > "$XHTTP_MODE_FILE"
 echo "✅ 已选择 Argo XHTTP 模式: ${XHTTP_MODE}"
-
-DEFAULT_MODE="${SAVED_MODE:-1}"
-echo ""
-echo "请选择 Cloudflare Argo 隧道模式："
-echo " [1] 固定隧道 (绑定自有域名，支持 Token 或 JSON)"
-echo " [2] 临时隧道 (免账号免域名，自动申请 trycloudflare.com 临时域名)"
-printf "请输入序号 [1-2] (直接回车沿用默认 [${DEFAULT_MODE}]): "
-read -r INPUT_MODE < /dev/tty
-TUNNEL_MODE="${INPUT_MODE:-$DEFAULT_MODE}"
-printf "%s" "$TUNNEL_MODE" > "$MODE_FILE"
+fi
 
 # ---------------- 4.3 固定隧道域名与 Token/JSON (HTTPS + H2 回源) ----------------
 USING_CF_TOKEN="0"
