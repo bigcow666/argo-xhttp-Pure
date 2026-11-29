@@ -1,12 +1,13 @@
 #!/bin/sh
 
-# ================= XPadding Obfs 默认参数区 =================
+# ================= XPadding Obfs & ECH 默认参数区 =================
 DEFAULT_XPADDING_BYTES="100-1000"
 DEFAULT_XPADDING_PLACEMENT="header"
 DEFAULT_XPADDING_HEADER="Cow-App-Context"
 DEFAULT_XPADDING_KEY="cow_utm_content"
 DEFAULT_XPADDING_METHOD="tokenish"
-# ============================================================
+DEFAULT_ECH_CONFIG="cloudflare-ech.com+https://223.5.5.5/dns-query"
+# ==================================================================
 
 # 固定持久化配置目录（所有参数独立文件存储，永不丢失）
 PERSIST_DIR="/etc/argo-xhttp"
@@ -17,13 +18,17 @@ chmod 700 "$PERSIST_DIR"
 UUID_FILE="${PERSIST_DIR}/uuid"
 PATH_FILE="${PERSIST_DIR}/path"
 MODE_FILE="${PERSIST_DIR}/mode"
+XHTTP_MODE_FILE="${PERSIST_DIR}/xhttp_mode"
 ARGO_PORT_FILE="${PERSIST_DIR}/argo_port"
+ARGO_CERT_FILE="${PERSIST_DIR}/argo_cert.pem"
+ARGO_KEY_FILE="${PERSIST_DIR}/argo_key.pem"
 DOMAIN_FILE="${PERSIST_DIR}/domain"
 TOKEN_FILE="${PERSIST_DIR}/token"
 ADDR_FILE="${PERSIST_DIR}/addr"
 DEC_FILE="${PERSIST_DIR}/decryption"
 ENC_FILE="${PERSIST_DIR}/encryption"
 FLOW_FILE="${PERSIST_DIR}/flow"
+ECH_CONF_FILE="${PERSIST_DIR}/ech.conf"
 OBFS_CONF_FILE="${PERSIST_DIR}/obfs.conf"
 OBFS_EN_LEGACY="${PERSIST_DIR}/obfs_enable"
 LINK_FILE="${PERSIST_DIR}/vless.link"
@@ -52,7 +57,7 @@ is_alive() {
     ps -eo stat,comm 2>/dev/null | awk -v p="$1" '$1 !~ /Z/ && $2 == p {found=1} END {exit !found}'
 }
 
-# JSON 字符串 URL 编码（用于动态生成 extra 参数）
+# JSON / 参数 URL 编码
 url_encode() {
     printf "%s" "$1" | sed \
         -e 's/%/%25/g' \
@@ -70,6 +75,27 @@ url_encode() {
         -e 's/&/%26/g' \
         -e 's/?/%3F/g' \
         -e 's/#/%23/g'
+}
+
+# 生成或复用本地自签证书（用于 Argo HTTPS + HTTP/2 回源）
+ensure_argo_self_cert() {
+    if [ -s "$ARGO_CERT_FILE" ] && [ -s "$ARGO_KEY_FILE" ]; then
+        echo "✅ 已沿用现有本地自签证书 (${ARGO_CERT_FILE})"
+        return 0
+    fi
+    openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+        -keyout "$ARGO_KEY_FILE" -out "$ARGO_CERT_FILE" \
+        -days 36500 -subj "/CN=localhost" >/dev/null 2>&1 || \
+    openssl req -x509 -nodes -newkey rsa:2048 \
+        -keyout "$ARGO_KEY_FILE" -out "$ARGO_CERT_FILE" \
+        -days 36500 -subj "/CN=localhost" >/dev/null 2>&1
+    if [ -s "$ARGO_CERT_FILE" ] && [ -s "$ARGO_KEY_FILE" ]; then
+        chmod 600 "$ARGO_KEY_FILE"
+        echo "✅ 已生成 100 年有效期本地自签证书 (${ARGO_CERT_FILE})"
+    else
+        echo "❌ 本地自签证书生成失败，请检查 openssl 是否正常！"
+        exit 1
+    fi
 }
 
 # 读取共享 Obfs 持久化配置（无则回退脚本顶部默认值）
@@ -108,6 +134,24 @@ OBFS_EOF
     rm -f "$OBFS_EN_LEGACY"
 }
 
+# 读取/保存 ECH 持久化配置
+load_ech_conf() {
+    ECH_ENABLE="1"
+    ECH_CONFIG="$DEFAULT_ECH_CONFIG"
+    if [ -f "$ECH_CONF_FILE" ]; then
+        . "$ECH_CONF_FILE"
+    fi
+    [ -z "$ECH_ENABLE" ] && ECH_ENABLE="1"
+    [ -z "$ECH_CONFIG" ] && ECH_CONFIG="$DEFAULT_ECH_CONFIG"
+}
+
+save_ech_conf() {
+    cat << ECH_EOF > "$ECH_CONF_FILE"
+ECH_ENABLE="${ECH_ENABLE}"
+ECH_CONFIG="${ECH_CONFIG}"
+ECH_EOF
+}
+
 # 生成 VLESS Encryption 密钥对 (参数1: 外观模式 native/xorpub/random)
 gen_vless_enc() {
     MODE_STYLE="${1:-xorpub}"
@@ -137,7 +181,7 @@ get_public_ip() {
 }
 
 echo "=================================================="
-echo "   argo-xhttp-Pure (Argo + SOCKS5[v4] + Reality[v4/v6])"
+echo "   argo-xhttp-Pure (Argo[H2自签+ECH] + SOCKS5[v4] + Reality[v4/v6])"
 echo "   内存固化: Xray(35MiB) / Cloudflare(30MiB) 无切片版"
 echo "=================================================="
 
@@ -236,6 +280,7 @@ fi
 SAVED_UUID=$(cat "$UUID_FILE" 2>/dev/null || true)
 SAVED_PATH=$(cat "$PATH_FILE" 2>/dev/null || true)
 SAVED_MODE=$(cat "$MODE_FILE" 2>/dev/null || true)
+SAVED_XHTTP_MODE=$(cat "$XHTTP_MODE_FILE" 2>/dev/null || true)
 SAVED_ARGO_PORT=$(cat "$ARGO_PORT_FILE" 2>/dev/null || true)
 SAVED_DOMAIN=$(cat "$DOMAIN_FILE" 2>/dev/null || true)
 SAVED_TOKEN=$(cat "$TOKEN_FILE" 2>/dev/null || true)
@@ -244,6 +289,7 @@ SAVED_DEC=$(cat "$DEC_FILE" 2>/dev/null || true)
 SAVED_ENC=$(cat "$ENC_FILE" 2>/dev/null || true)
 SAVED_FLOW=$(cat "$FLOW_FILE" 2>/dev/null || true)
 load_obfs_conf
+load_ech_conf
 
 SAVED_SOCKS_EN=$(cat "$SOCKS_EN_FILE" 2>/dev/null || true)
 SAVED_SOCKS_PORT=$(cat "$SOCKS_PORT_FILE" 2>/dev/null || true)
@@ -259,6 +305,9 @@ SAVED_REALITY_SID=$(cat "$REALITY_SID_FILE" 2>/dev/null || true)
 SAVED_REALITY_DEC=$(cat "$REALITY_DEC_FILE" 2>/dev/null || true)
 SAVED_REALITY_ENC=$(cat "$REALITY_ENC_FILE" 2>/dev/null || true)
 SAVED_REALITY_FLOW=$(cat "$REALITY_FLOW_FILE" 2>/dev/null || true)
+
+# 生成或沿用本地自签证书
+ensure_argo_self_cert
 
 # ---------------- 4.1 UUID 与 Path (Argo 与 Reality 共用) ----------------
 if [ -n "$SAVED_UUID" ] && [ -n "$SAVED_PATH" ]; then
@@ -287,7 +336,7 @@ fi
 RAND_STR=$(echo "$XHTTP_PATH" | sed 's/^\///')
 ENCODED_PATH="%2F${RAND_STR}"
 
-# ---------------- 4.2 Argo 本地回环端口与隧道模式 ----------------
+# ---------------- 4.2 Argo 本地回环端口、XHTTP 模式与隧道模式 ----------------
 DEF_ARGO_PORT="${SAVED_ARGO_PORT:-8080}"
 echo ""
 printf "请输入 Argo 本地回环端口 (直接回车默认 [${DEF_ARGO_PORT}]): "
@@ -295,77 +344,97 @@ read -r IN_ARGO_PORT < /dev/tty
 ARGO_PORT="${IN_ARGO_PORT:-$DEF_ARGO_PORT}"
 printf "%s" "$ARGO_PORT" > "$ARGO_PORT_FILE"
 
+DEF_XHTTP_MODE="${SAVED_XHTTP_MODE:-stream-one}"
+echo ""
+echo "请选择 Argo XHTTP 客户端传输模式 (服务端统一为 auto 全兼容)："
+echo " [1] stream-one (推荐，低延迟单连接双向流，需 H2 回源)"
+echo " [2] packet-up (高兼容，上行分包，同样支持 H2 回源)"
+printf "请输入序号 [1-2] (直接回车沿用默认 [${DEF_XHTTP_MODE}]): "
+read -r IN_XHTTP_MODE < /dev/tty
+case "$IN_XHTTP_MODE" in
+1) XHTTP_MODE="stream-one";;
+2) XHTTP_MODE="packet-up";;
+*) XHTTP_MODE="$DEF_XHTTP_MODE";;
+esac
+printf "%s" "$XHTTP_MODE" > "$XHTTP_MODE_FILE"
+echo "✅ 已选择 Argo XHTTP 模式: ${XHTTP_MODE}"
+
 DEFAULT_MODE="${SAVED_MODE:-1}"
 echo ""
 echo "请选择 Cloudflare Argo 隧道模式："
-echo "  [1] 固定隧道 (绑定自有域名，支持 Token 或 JSON)"
-echo "  [2] 临时隧道 (免账号免域名，自动申请 trycloudflare.com 临时域名)"
+echo " [1] 固定隧道 (绑定自有域名，支持 Token 或 JSON)"
+echo " [2] 临时隧道 (免账号免域名，自动申请 trycloudflare.com 临时域名)"
 printf "请输入序号 [1-2] (直接回车沿用默认 [${DEFAULT_MODE}]): "
 read -r INPUT_MODE < /dev/tty
 TUNNEL_MODE="${INPUT_MODE:-$DEFAULT_MODE}"
 printf "%s" "$TUNNEL_MODE" > "$MODE_FILE"
 
-# ---------------- 4.3 固定隧道域名与 Token ----------------
+# ---------------- 4.3 固定隧道域名与 Token/JSON (HTTPS + H2 回源) ----------------
+USING_CF_TOKEN="0"
 if [ "$TUNNEL_MODE" = "1" ]; then
-    printf "💡 CF Tunnel 可自行前往 CF 官网设置 Token 及路由，或打开 \033[4;36mhttps://fscarmen.cloudflare.now.cc/\033[0m 获取 JSON Token\n"
-    if [ -n "$SAVED_DOMAIN" ]; then
-        echo "✅ 已锁定固定隧道域名: ${SAVED_DOMAIN}"
-        printf "直接回车沿用 [${SAVED_DOMAIN}]，或输入新域名覆盖: "
-        read -r INPUT_DOMAIN < /dev/tty
-        if [ -n "$INPUT_DOMAIN" ]; then
-            CF_DOMAIN="$INPUT_DOMAIN"
-            printf "%s" "$CF_DOMAIN" > "$DOMAIN_FILE"
-        else
-            CF_DOMAIN="$SAVED_DOMAIN"
-        fi
-    else
-        while [ -z "$CF_DOMAIN" ]; do
-            printf "请输入 Argo 固定隧道域名 (例如 tunnel.example.com): "
-            read -r CF_DOMAIN < /dev/tty
-        done
-        printf "%s" "$CF_DOMAIN" > "$DOMAIN_FILE"
-    fi
+printf "💡 CF Tunnel 可自行前往 CF 官网设置 Token 及路由，或打开 \033[4;36mhttps://fscarmen.cloudflare.now.cc/\033[0m 获取 JSON Token\n"
+if [ -n "$SAVED_DOMAIN" ]; then
+echo "✅ 已锁定固定隧道域名: ${SAVED_DOMAIN}"
+printf "直接回车沿用 [${SAVED_DOMAIN}]，或输入新域名覆盖: "
+read -r INPUT_DOMAIN < /dev/tty
+if [ -n "$INPUT_DOMAIN" ]; then
+CF_DOMAIN="$INPUT_DOMAIN"
+printf "%s" "$CF_DOMAIN" > "$DOMAIN_FILE"
+else
+CF_DOMAIN="$SAVED_DOMAIN"
+fi
+else
+while [ -z "$CF_DOMAIN" ]; do
+printf "请输入 Argo 固定隧道域名 (例如 tunnel.example.com): "
+read -r CF_DOMAIN < /dev/tty
+done
+printf "%s" "$CF_DOMAIN" > "$DOMAIN_FILE"
+fi
 
-    if [ -n "$SAVED_TOKEN" ]; then
-        TOK_PREVIEW=$(echo "$SAVED_TOKEN" | cut -c 1-28)
-        echo "✅ 已锁定隧道凭证 (Token/JSON): ${TOK_PREVIEW}..."
-        printf "直接回车沿用现有凭证，或粘贴新 Token / JSON 覆盖: "
-        read -r INPUT_TOKEN < /dev/tty
-        if [ -n "$INPUT_TOKEN" ]; then
-            CF_TOKEN="$INPUT_TOKEN"
-            printf "%s" "$CF_TOKEN" > "$TOKEN_FILE"
-        else
-            CF_TOKEN="$SAVED_TOKEN"
-        fi
-    else
-        while [ -z "$CF_TOKEN" ]; do
-            printf "请输入 Argo 隧道 Token (eyJh...) 或 JSON: "
-            read -r CF_TOKEN < /dev/tty
-        done
-        printf "%s" "$CF_TOKEN" > "$TOKEN_FILE"
-    fi
+if [ -n "$SAVED_TOKEN" ]; then
+TOK_PREVIEW=$(echo "$SAVED_TOKEN" | cut -c 1-28)
+echo "✅ 已锁定隧道凭证 (Token/JSON): ${TOK_PREVIEW}..."
+printf "直接回车沿用现有凭证，或粘贴新 Token / JSON 覆盖: "
+read -r INPUT_TOKEN < /dev/tty
+if [ -n "$INPUT_TOKEN" ]; then
+CF_TOKEN="$INPUT_TOKEN"
+printf "%s" "$CF_TOKEN" > "$TOKEN_FILE"
+else
+CF_TOKEN="$SAVED_TOKEN"
+fi
+else
+while [ -z "$CF_TOKEN" ]; do
+printf "请输入 Argo 隧道 Token (eyJh...) 或 JSON: "
+read -r CF_TOKEN < /dev/tty
+done
+printf "%s" "$CF_TOKEN" > "$TOKEN_FILE"
+fi
 
-    if echo "$CF_TOKEN" | grep -q '{'; then
-        printf "%s" "$CF_TOKEN" > "${PERSIST_DIR}/tunnel.json"
-        TUNNEL_ID=$(echo "$CF_TOKEN" | grep -oE '"TunnelID":[[:space:]]*"[^"]+"' | sed -E 's/.*"([^"]+)"/\1/')
-        cat << YAML > "${PERSIST_DIR}/config.yml"
+if echo "$CF_TOKEN" | grep -q '{'; then
+printf "%s" "$CF_TOKEN" > "${PERSIST_DIR}/tunnel.json"
+TUNNEL_ID=$(echo "$CF_TOKEN" | grep -oE '"TunnelID":[[:space:]]*"[^"]+"' | sed -E 's/.*"([^"]+)"/\1/')
+cat << YAML > "${PERSIST_DIR}/config.yml"
 tunnel: ${TUNNEL_ID}
 credentials-file: ${PERSIST_DIR}/tunnel.json
 protocol: http2
 ingress:
-  - hostname: ${CF_DOMAIN}
-    service: http://127.0.0.1:${ARGO_PORT}
-  - service: http_status:404
+- hostname: ${CF_DOMAIN}
+service: https://127.0.0.1:${ARGO_PORT}
+originRequest:
+noTLSVerify: true
+http2Origin: true
+- service: http_status:404
 YAML
-        CF_RUN_ARGS="tunnel --no-autoupdate --protocol http2 --ha-connections 1 --config ${PERSIST_DIR}/config.yml run"
-    else
-        rm -f "${PERSIST_DIR}/config.yml" "${PERSIST_DIR}/tunnel.json"
-        CF_RUN_ARGS="tunnel --no-autoupdate --protocol http2 --ha-connections 1 run --token ${CF_TOKEN}"
-    fi
+CF_RUN_ARGS="tunnel --no-autoupdate --protocol http2 --ha-connections 1 --config ${PERSIST_DIR}/config.yml run"
 else
-    echo "⚡ 已选择【临时隧道】..."
-    rm -f /var/log/cloudflared.log "${PERSIST_DIR}/config.yml" "${PERSIST_DIR}/tunnel.json"
-    CF_RUN_ARGS="tunnel --no-autoupdate --protocol http2 --ha-connections 1 --url http://127.0.0.1:${ARGO_PORT} --logfile /var/log/cloudflared.log"
+USING_CF_TOKEN="1"
+rm -f "${PERSIST_DIR}/config.yml" "${PERSIST_DIR}/tunnel.json"
+CF_RUN_ARGS="tunnel --no-autoupdate --protocol http2 --ha-connections 1 run --token ${CF_TOKEN}"
+fi
+else
+echo "⚡ 已选择(自动启用 HTTPS + HTTP/2 回源)..."
+rm -f /var/log/cloudflared.log "${PERSIST_DIR}/config.yml" "${PERSIST_DIR}/tunnel.json"
+CF_RUN_ARGS="tunnel --no-autoupdate --protocol http2 --ha-connections 1 --url https://127.0.0.1:${ARGO_PORT} --no-tls-verify --http2-origin --logfile /var/log/cloudflared.log"
 fi
 
 # ---------------- 4.4 优选域名读取与写入 ----------------
@@ -378,7 +447,7 @@ echo "  [3] saas.sin.fan"
 echo "  [4] cf.0sm.com"
 echo "  [5] freeyx.cloudflare88.eu.org"
 echo "  [6] 手动输入自定义优选域名或 IP"
-printf "请输入序号 [0-6] (回车默认 [1]): "
+printf "请输入序号 [0-6] (回车沿用默认 [${SAVED_ADDR:-cloudflare.182682.xyz}]): "
 read -r OPT_CHOICE < /dev/tty
 
 case "$OPT_CHOICE" in
@@ -399,9 +468,9 @@ case "$OPT_CHOICE" in
 esac
 printf "%s" "$ADDR" > "$ADDR_FILE"
 
-# ---------------- 4.5 Argo VLESS Encryption、Flow 与 Obfs 配置 ----------------
+# ---------------- 4.5 Argo VLESS Encryption、Flow、ECH 与 Obfs 配置 ----------------
 echo ""
-echo "=== 4.5 Argo VLESS Encryption (enc)、Flow 与 Obfs 配置 ==="
+echo "=== 4.5 Argo VLESS Encryption (enc)、Flow、ECH 与 Obfs 配置 ==="
 XRAY_DECRYPTION="none"
 XRAY_ENCRYPTION="none"
 NEED_GEN_ENC="0"
@@ -491,6 +560,45 @@ else
     XRAY_FLOW=""
 fi
 printf "%s" "$XRAY_FLOW" > "$FLOW_FILE"
+
+# ECH 持久化配置（/etc/argo-xhttp/ech.conf）
+echo ""
+echo "当前已保存 ECH 配置: $([ "$ECH_ENABLE" = "1" ] && echo "开启 (${ECH_CONFIG})" || echo "关闭")"
+echo "请选择 Argo 客户端 ECH (Encrypted Client Hello) 选项："
+echo "  [1] 沿用当前配置 (默认)"
+echo "  [2] 开启 - 阿里 DoH (cloudflare-ech.com+https://223.5.5.5/dns-query)"
+echo "  [3] 开启 - 腾讯 DoH (cloudflare-ech.com+https://doh.pub/dns-query)"
+echo "  [4] 开启 - Quad9 DoH (cloudflare-ech.com+https://9.9.9.9/dns-query)"
+echo "  [5] 开启 - AdGuard DoH (cloudflare-ech.com+https://dns.adguard-dns.com/dns-query)"
+echo "  [6] 开启 - Cloudflare DoH (cloudflare-ech.com+https://1.1.1.1/dns-query)"
+echo "  [7] 开启 - 自定义 ECH 配置字符串"
+echo "  [8] 关闭 ECH"
+printf "请选择 [1-8] (直接回车默认 [1]): "
+read -r ECH_CHOICE < /dev/tty
+case "$ECH_CHOICE" in
+    2) ECH_ENABLE="1"; ECH_CONFIG="cloudflare-ech.com+https://223.5.5.5/dns-query" ;;
+    3) ECH_ENABLE="1"; ECH_CONFIG="cloudflare-ech.com+https://doh.pub/dns-query" ;;
+    4) ECH_ENABLE="1"; ECH_CONFIG="cloudflare-ech.com+https://9.9.9.9/dns-query" ;;
+    5) ECH_ENABLE="1"; ECH_CONFIG="cloudflare-ech.com+https://dns.adguard-dns.com/dns-query" ;;
+    6) ECH_ENABLE="1"; ECH_CONFIG="cloudflare-ech.com+https://1.1.1.1/dns-query" ;;
+    7)
+        ECH_ENABLE="1"
+        printf "请输入自定义 ECH 字符串 (例如 cloudflare-ech.com+https://你的DoH/dns-query): "
+        read -r IN_ECH < /dev/tty
+        [ -n "$IN_ECH" ] && ECH_CONFIG="$IN_ECH"
+        ;;
+    8) ECH_ENABLE="0" ;;
+    *) ;;
+esac
+save_ech_conf
+if [ "$ECH_ENABLE" = "1" ]; then
+    ECH_PARAM="&ech=$(url_encode "$ECH_CONFIG")"
+    ECH_STATUS="开启 (${ECH_CONFIG})"
+else
+    ECH_PARAM=""
+    ECH_STATUS="关闭"
+fi
+echo "✅ ECH 状态: ${ECH_STATUS}"
 
 # Argo XPadding Obfs 配置（持久化至 /etc/argo-xhttp/obfs.conf）
 echo ""
@@ -792,7 +900,7 @@ if [ "$REALITY_ENABLE" = "1" ]; then
 fi
 
 echo ""
-echo "=== 5. 写入优化后的 Xray 配置 (Argo: packet-up / SOCKS5: v4 / Reality: auto 双栈) ==="
+echo "=== 5. 写入优化后的 Xray 配置 (Argo: auto+自签TLS / SOCKS5: v4 / Reality: auto 双栈) ==="
 
 EXTRA_INBOUNDS=""
 
@@ -873,10 +981,22 @@ ${CLIENT_JSON}
         "network": "xhttp",
         "xhttpSettings": {
           "path": "${XHTTP_PATH}",
-          "mode": "packet-up",
+          "mode": "auto",
           "xPaddingBytes": "${XPADDING_BYTES}"${ARGO_OBFS_JSON}
         },
-        "security": "none",
+        "security": "tls",
+        "tlsSettings": {
+          "alpn": [
+            "h2",
+            "http/1.1"
+          ],
+          "certificates": [
+            {
+              "certificateFile": "${ARGO_CERT_FILE}",
+              "keyFile": "${ARGO_KEY_FILE}"
+            }
+          ]
+        },
         "sockopt": {
           "trustedXForwardedFor": [
             "CF-Connecting-IP",
@@ -919,24 +1039,24 @@ JSON
 echo "=== 6. 彻底清理旧进程并启动服务 (35M/30M + GOGC=20) ==="
 
 if command -v rc-service >/dev/null 2>&1; then
-    mkdir -p /run/openrc
-    touch /run/openrc/softlevel
-    rc-service cloudflared stop >/dev/null 2>&1 || true
-    rc-service xray stop >/dev/null 2>&1 || true
-    rc-service cloudflared zap >/dev/null 2>&1 || true
-    rc-service xray zap >/dev/null 2>&1 || true
+mkdir -p /run/openrc
+touch /run/openrc/softlevel
+rc-service cloudflared stop >/dev/null 2>&1 || true
+rc-service xray stop >/dev/null 2>&1 || true
+rc-service cloudflared zap >/dev/null 2>&1 || true
+rc-service xray zap >/dev/null 2>&1 || true
 fi
 if command -v systemctl >/dev/null 2>&1; then
-    systemctl stop cloudflared xray >/dev/null 2>&1 || true
+systemctl stop cloudflared xray >/dev/null 2>&1 || true
 fi
 killall -9 cloudflared xray >/dev/null 2>&1 || true
 rm -f /run/xray.pid /run/cloudflared.pid /run/openrc/started/xray /run/openrc/started/cloudflared
 
 if [ "$OS" = "alpine" ] && command -v rc-service >/dev/null 2>&1; then
-    mkdir -p /run/openrc
-    touch /run/openrc/softlevel
+mkdir -p /run/openrc
+touch /run/openrc/softlevel
 
-    cat << 'OPENRC_XRAY' > /etc/init.d/xray
+cat << 'OPENRC_XRAY' > /etc/init.d/xray
 #!/sbin/openrc-run
 name="xray"
 command="/usr/local/bin/xray"
@@ -948,11 +1068,11 @@ rc_ulimit="-n 65535"
 export GOMEMLIMIT=35MiB
 export GOGC=20
 
-depend() { need net; }
+depend() { need net;}
 OPENRC_XRAY
-    chmod +x /etc/init.d/xray
+chmod +x /etc/init.d/xray
 
-    cat << OPENRC_CF > /etc/init.d/cloudflared
+cat << OPENRC_CF > /etc/init.d/cloudflared
 #!/sbin/openrc-run
 name="cloudflared"
 command="${CF_BIN}"
@@ -964,18 +1084,18 @@ rc_ulimit="-n 65535"
 export GOMEMLIMIT=30MiB
 export GOGC=20
 
-depend() { need net; }
+depend() { need net;}
 OPENRC_CF
-    chmod +x /etc/init.d/cloudflared
+chmod +x /etc/init.d/cloudflared
 
-    rc-update add xray default >/dev/null 2>&1 || true
-    rc-update add cloudflared default >/dev/null 2>&1 || true
-    rc-service xray start >/dev/null 2>&1 || true
-    sleep 1
-    rc-service cloudflared start >/dev/null 2>&1 || true
+rc-update add xray default >/dev/null 2>&1 || true
+rc-update add cloudflared default >/dev/null 2>&1 || true
+rc-service xray start >/dev/null 2>&1 || true
+sleep 1
+rc-service cloudflared start >/dev/null 2>&1 || true
 
 elif command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-    cat << 'SYS_XRAY' > /etc/systemd/system/xray.service
+cat << 'SYS_XRAY' > /etc/systemd/system/xray.service
 [Unit]
 Description=Xray Local & Direct Service
 After=network.target
@@ -993,7 +1113,7 @@ RestartSec=3
 WantedBy=multi-user.target
 SYS_XRAY
 
-    cat << SYS_CF > /etc/systemd/system/cloudflared.service
+cat << SYS_CF > /etc/systemd/system/cloudflared.service
 [Unit]
 Description=Cloudflare Argo Tunnel (Lite Single-Connection)
 After=network.target
@@ -1011,72 +1131,72 @@ RestartSec=5
 WantedBy=multi-user.target
 SYS_CF
 
-    systemctl daemon-reload
-    systemctl enable xray cloudflared >/dev/null 2>&1 || true
-    systemctl start xray >/dev/null 2>&1 || true
-    sleep 1
-    systemctl start cloudflared >/dev/null 2>&1 || true
+systemctl daemon-reload
+systemctl enable xray cloudflared >/dev/null 2>&1 || true
+systemctl start xray >/dev/null 2>&1 || true
+sleep 1
+systemctl start cloudflared >/dev/null 2>&1 || true
 fi
 
 sleep 2
 if ! is_alive "xray"; then
-    GOMEMLIMIT=35MiB GOGC=20 nohup /usr/local/bin/xray run -c "${XRAY_CONF_DIR}/config.json" >/dev/null 2>&1 &
+GOMEMLIMIT=35MiB GOGC=20 nohup /usr/local/bin/xray run -c "${XRAY_CONF_DIR}/config.json" >/dev/null 2>&1 &
 fi
 if ! is_alive "cloudflared"; then
-    GOMEMLIMIT=30MiB GOGC=20 nohup ${CF_BIN} ${CF_RUN_ARGS} >/dev/null 2>&1 &
+GOMEMLIMIT=30MiB GOGC=20 nohup ${CF_BIN} ${CF_RUN_ARGS} >/dev/null 2>&1 &
 fi
 
 sleep 2
 if is_alive "xray" && is_alive "cloudflared"; then
-    echo "✅ Xray 与 cloudflared 均已成功启动并运行！"
+echo "✅ Xray 与 cloudflared 均已成功启动并运行！"
 else
-    echo "⚠️ 警告：部分进程未能正常启动，请执行 ps aux 检查！"
+echo "⚠️ 警告：部分进程未能正常启动，请执行 ps aux 检查！"
 fi
 
 if [ "$TUNNEL_MODE" = "2" ]; then
-    echo "⏳ 正在等待 Cloudflare 分配临时隧道域名 (约 3~8 秒)..."
-    CF_DOMAIN=""
-    for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
-        sleep 1
-        if [ -f /var/log/cloudflared.log ]; then
-            CF_DOMAIN=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /var/log/cloudflared.log | head -n 1 | sed 's/https:\/\///' || true)
-            [ -n "$CF_DOMAIN" ] && break
-        fi
-    done
-    [ -z "$CF_DOMAIN" ] && CF_DOMAIN="请检查 /var/log/cloudflared.log 获取临时域名"
+echo "⏳ 正在等待 Cloudflare 分配临时隧道域名 (约 3~8 秒)..."
+CF_DOMAIN=""
+for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+sleep 1
+if [ -f /var/log/cloudflared.log ]; then
+CF_DOMAIN=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /var/log/cloudflared.log | head -n 1 | sed 's/https:\/\///' || true)
+[ -n "$CF_DOMAIN" ] && break
+fi
+done
+[ -z "$CF_DOMAIN" ] && CF_DOMAIN="请检查 /var/log/cloudflared.log 获取临时域名"
 fi
 
 FINAL_ADDR="${ADDR:-$CF_DOMAIN}"
 if [ "$OBFS_ENABLE" = "1" ]; then
-    EXTRA_JSON="{\"xPaddingBytes\":\"${XPADDING_BYTES}\",${OBFS_EXTRA_FIELDS},\"xmux\":{\"maxConnections\":\"1-3\",\"hMaxRequestTimes\":\"100-200\",\"hMaxReusableSecs\":\"30-60\",\"hKeepAlivePeriod\":15}}"
+EXTRA_JSON="{\"xPaddingBytes\":\"${XPADDING_BYTES}\",${OBFS_EXTRA_FIELDS},\"xmux\":{\"maxConnections\":\"1-3\",\"hMaxRequestTimes\":\"100-200\",\"hMaxReusableSecs\":\"30-60\",\"hKeepAlivePeriod\":15}}"
 else
-    EXTRA_JSON="{\"xPaddingBytes\":\"${XPADDING_BYTES}\",\"xmux\":{\"maxConcurrency\":\"2-4\",\"hMaxRequestTimes\":\"100-200\",\"hMaxReusableSecs\":\"30-60\",\"hKeepAlivePeriod\":15}}"
+EXTRA_JSON="{\"xPaddingBytes\":\"${XPADDING_BYTES}\",\"xmux\":{\"maxConcurrency\":\"2-4\",\"hMaxRequestTimes\":\"100-200\",\"hMaxReusableSecs\":\"30-60\",\"hKeepAlivePeriod\":15}}"
 fi
 EXTRA_PARAM="&extra=$(url_encode "$EXTRA_JSON")"
 
-VLESS_LINK="vless://${UUID}@${FINAL_ADDR}:443?encryption=${XRAY_ENCRYPTION}${FLOW_PARAM}&security=tls&sni=${CF_DOMAIN}&fp=chrome&alpn=h2&type=xhttp&host=${CF_DOMAIN}&path=${ENCODED_PATH}&mode=packet-up${EXTRA_PARAM}#Argo-XHTTP-${CF_DOMAIN}"
+VLESS_LINK="vless://${UUID}@${FINAL_ADDR}:443?encryption=${XRAY_ENCRYPTION}${FLOW_PARAM}&security=tls&sni=${CF_DOMAIN}&fp=chrome&alpn=h2${ECH_PARAM}&type=xhttp&host=${CF_DOMAIN}&path=${ENCODED_PATH}&mode=${XHTTP_MODE}${EXTRA_PARAM}#Argo-XHTTP-${XHTTP_MODE}-${CF_DOMAIN}"
 printf "%s\n" "$VLESS_LINK" > "$LINK_FILE"
 
 SERVER_IP=""
 if [ "$SOCKS_ENABLE" = "1" ] || [ "$REALITY_ENABLE" = "1" ]; then
-    SERVER_IP=$(get_public_ip)
+SERVER_IP=$(get_public_ip)
 fi
 
 if [ "$SOCKS_ENABLE" = "1" ]; then
-    SOCKS_AUTH_B64=$(printf "%s:%s" "$SOCKS_USER" "$SOCKS_PASS" | openssl base64 -A)
-    SOCKS_LINK="socks://${SOCKS_AUTH_B64}@${SERVER_IP}:${SOCKS_PORT}#SOCKS5-${SOCKS_PORT}"
-    printf "%s\n" "$SOCKS_LINK" > "$SOCKS_LINK_FILE"
+SOCKS_AUTH_B64=$(printf "%s:%s" "$SOCKS_USER" "$SOCKS_PASS" | openssl base64 -A)
+SOCKS_LINK="socks://${SOCKS_AUTH_B64}@${SERVER_IP}:${SOCKS_PORT}#SOCKS5-${SOCKS_PORT}"
+printf "%s\n" "$SOCKS_LINK" > "$SOCKS_LINK_FILE"
 else
-    rm -f "$SOCKS_LINK_FILE"
+rm -f "$SOCKS_LINK_FILE"
 fi
 
 if [ "$REALITY_ENABLE" = "1" ]; then
-    REALITY_EXTRA_JSON="{\"xPaddingBytes\":\"${XPADDING_BYTES}\"}"
-    REALITY_EXTRA_PARAM="&extra=$(url_encode "$REALITY_EXTRA_JSON")"
-    REALITY_LINK="vless://${UUID}@${SERVER_IP}:${REALITY_PORT}?encryption=${REALITY_ENC}${REALITY_FLOW_PARAM}&security=reality&sni=${REALITY_SNI}&fp=chrome&pbk=${REALITY_PUB}&sid=${REALITY_SID}&type=xhttp&host=${REALITY_SNI}&path=${ENCODED_PATH}&mode=auto${REALITY_EXTRA_PARAM}#Reality-XHTTP-${REALITY_PORT}"
-    printf "%s\n" "$REALITY_LINK" > "$REALITY_LINK_FILE"
+REALITY_EXTRA_JSON="{\"xPaddingBytes\":\"${XPADDING_BYTES}\"}"
+REALITY_EXTRA_PARAM="&extra=$(url_encode "$REALITY_EXTRA_JSON")"
+REALITY_LINK="vless://${UUID}@${SERVER_IP}:${REALITY_PORT}?encryption=${REALITY_ENC}${REALITY_FLOW_PARAM}&security=reality&sni=${REALITY_SNI}&fp=chrome&pbk=${REALITY_PUB}&sid=${REALITY_SID}&type=xhttp&host=${REALITY_SNI}&path=${ENCODED_PATH}&mode=auto${REALITY_EXTRA_PARAM}#Reality-XHTTP-${REALITY_PORT}"
+printf "%s\n" "$REALITY_LINK" > "$REALITY_LINK_FILE"
 else
-    rm -f "$REALITY_LINK_FILE"
+rm -f "$REALITY_LINK_FILE"
 fi
 
 ENC_STATUS="none"
@@ -1084,45 +1204,49 @@ ENC_STATUS="none"
 
 echo ""
 echo "=================================================="
-echo "✅ argo-xhttp-Pure (无切片满血版) 部署完成！"
+echo "✅ argo-xhttp-Pure (自签H2回源 + ECH 版) 部署完成！"
 echo "=================================================="
-echo "固定配置目录     : /etc/argo-xhttp/"
-echo "内存与GC策略     : Xray(35M) / Cloudflare(30M), GOGC=20"
-echo "共用 UUID        : ${UUID}"
-echo "共用 Path        : ${XHTTP_PATH}"
+echo "固定配置目录: /etc/argo-xhttp/"
+echo "内存与GC策略: Xray(35M) / Cloudflare(30M), GOGC=20"
+echo "共用 UUID: ${UUID}"
+echo "共用 Path: ${XHTTP_PATH}"
 echo "--------------------------------------------------"
-echo "【1. Argo XHTTP 节点 (packet-up)】"
-echo "本地回环端口     : 127.0.0.1:${ARGO_PORT}"
-echo "隧道域名 (SNI)   : ${CF_DOMAIN}"
-echo "连接地址 (优选)  : ${FINAL_ADDR}"
-echo "Encryption (enc) : ${ENC_STATUS}"
-echo "Flow (流控)      : ${XRAY_FLOW:-none}"
-echo "XPadding Obfs    : ${OBFS_STATUS}"
-printf "\033[1;33m⚠️  重要提示：如果您更改了 XPadding Obfs 选项，必须重新导入下方节点链接才能生效！\033[0m\n"
+echo ""
+echo "本地回环端口: https://127.0.0.1:${ARGO_PORT} (自签证书 + H2)"
+echo "隧道域名 (SNI): ${CF_DOMAIN}"
+echo "连接地址 (优选): ${FINAL_ADDR}"
+echo "ECH 配置: ${ECH_STATUS}"
+echo "Encryption (enc): ${ENC_STATUS}"
+echo "Flow (流控): ${XRAY_FLOW:-none}"
+echo "XPadding Obfs: ${OBFS_STATUS}"
+if [ "$USING_CF_TOKEN" = "1" ]; then
+printf "\033[1;33m⚠️ Token 托管提示：请务必在 CF Zero Trust 后台将 Service 设为 HTTPS (127.0.0.1:${ARGO_PORT})，并在 TLS 设置中开启 [No TLS Verify] 与 [HTTP2 connection]！\033[0m\n"
+fi
+printf "\033[1;33m⚠️ 重要提示：如果您更改了模式、ECH 或 Obfs 选项，必须重新导入下方节点链接才能生效！\033[0m\n"
 echo ""
 echo "${VLESS_LINK}"
 
 if [ "$SOCKS_ENABLE" = "1" ]; then
-    echo "--------------------------------------------------"
-    echo "【2. SOCKS5 节点 (仅 IPv4: 0.0.0.0)】 (请确保防火墙放行 TCP/UDP ${SOCKS_PORT})"
-    echo "地址:端口        : ${SERVER_IP}:${SOCKS_PORT}"
-    echo "用户名 / 密码    : ${SOCKS_USER} / ${SOCKS_PASS}"
-    echo ""
-    echo "${SOCKS_LINK}"
+echo "--------------------------------------------------"
+echo " (请确保防火墙放行 TCP/UDP ${SOCKS_PORT})"
+echo "地址:端口: ${SERVER_IP}:${SOCKS_PORT}"
+echo "用户名 / 密码: ${SOCKS_USER} / ${SOCKS_PASS}"
+echo ""
+echo "${SOCKS_LINK}"
 fi
 
 if [ "$REALITY_ENABLE" = "1" ]; then
-    R_ENC_STATUS="none"
-    [ "$REALITY_DEC" != "none" ] && R_ENC_STATUS="$(printf "%s" "$REALITY_DEC" | cut -c 1-36)..."
-    echo "--------------------------------------------------"
-    echo "【3. XHTTP + ENC + Reality 直连节点 (auto 双栈 ::)】 (请确保防火墙放行 TCP ${REALITY_PORT})"
-    echo "地址:端口        : ${SERVER_IP}:${REALITY_PORT}"
-    echo "SNI / Host       : ${REALITY_SNI}"
-    echo "Public Key / SID : ${REALITY_PUB} / ${REALITY_SID}"
-    echo "Encryption (enc) : ${R_ENC_STATUS}"
-    echo "Flow (流控)      : ${REALITY_FLOW:-none}"
-    echo ""
-    echo "${REALITY_LINK}"
+R_ENC_STATUS="none"
+[ "$REALITY_DEC" != "none" ] && R_ENC_STATUS="$(printf "%s" "$REALITY_DEC" | cut -c 1-36)..."
+echo "--------------------------------------------------"
+echo " (请确保防火墙放行 TCP ${REALITY_PORT})"
+echo "地址:端口: ${SERVER_IP}:${REALITY_PORT}"
+echo "SNI / Host: ${REALITY_SNI}"
+echo "Public Key / SID: ${REALITY_PUB} / ${REALITY_SID}"
+echo "Encryption (enc): ${R_ENC_STATUS}"
+echo "Flow (流控): ${REALITY_FLOW:-none}"
+echo ""
+echo "${REALITY_LINK}"
 fi
 
 echo "=================================================="

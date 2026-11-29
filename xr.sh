@@ -1,12 +1,13 @@
 #!/bin/sh
 
-# ================= XPadding Obfs 默认参数区 =================
+# ================= XPadding Obfs & ECH 默认参数区 =================
 DEFAULT_XPADDING_BYTES="100-1000"
 DEFAULT_XPADDING_PLACEMENT="header"
 DEFAULT_XPADDING_HEADER="Cow-App-Context"
 DEFAULT_XPADDING_KEY="cow_utm_content"
 DEFAULT_XPADDING_METHOD="tokenish"
-# ============================================================
+DEFAULT_ECH_CONFIG="cloudflare-ech.com+https://223.5.5.5/dns-query"
+# ==================================================================
 
 GITHUB_HOME="https://github.com/bigcow666"
 XR_URL="https://raw.githubusercontent.com/bigcow666/argo-xhttp-Pure/main/xr.sh"
@@ -15,6 +16,13 @@ PERSIST_DIR="/etc/argo-xhttp"
 XRAY_CONF="/usr/local/etc/xray/config.json"
 OBFS_CONF_FILE="${PERSIST_DIR}/obfs.conf"
 OBFS_EN_LEGACY="${PERSIST_DIR}/obfs_enable"
+MODE_FILE="${PERSIST_DIR}/mode"
+XHTTP_MODE_FILE="${PERSIST_DIR}/xhttp_mode"
+ARGO_PORT_FILE="${PERSIST_DIR}/argo_port"
+ECH_CONF_FILE="${PERSIST_DIR}/ech.conf"
+ADDR_FILE="${PERSIST_DIR}/addr"
+DOMAIN_FILE="${PERSIST_DIR}/domain"
+TOKEN_FILE="${PERSIST_DIR}/token"
 
 # 每次启动自动静默更新覆盖 /usr/local/bin/xr（带超时防卡死，有新版自动重载）
 if [ "${XR_UPDATED:-0}" != "1" ]; then
@@ -108,7 +116,6 @@ load_obfs_conf() {
     [ -z "$XPADDING_METHOD" ] && XPADDING_METHOD="$DEFAULT_XPADDING_METHOD"
 }
 
-# 保存共享 Obfs 持久化配置（供安装脚本与 xr.sh 共用）
 save_obfs_conf() {
     mkdir -p "$PERSIST_DIR"
     cat << OBFS_EOF > "$OBFS_CONF_FILE"
@@ -122,6 +129,26 @@ OBFS_EOF
     rm -f "$OBFS_EN_LEGACY"
 }
 
+load_ech_conf() {
+    ECH_ENABLE="1"
+    ECH_CONFIG="$DEFAULT_ECH_CONFIG"
+    if [ -f "$ECH_CONF_FILE" ]; then
+        . "$ECH_CONF_FILE"
+    elif [ -f "${PERSIST_DIR}/vless.link" ] && ! grep -q 'ech=' "${PERSIST_DIR}/vless.link" 2>/dev/null; then
+        ECH_ENABLE="0"
+    fi
+    [ -z "$ECH_ENABLE" ] && ECH_ENABLE="1"
+    [ -z "$ECH_CONFIG" ] && ECH_CONFIG="$DEFAULT_ECH_CONFIG"
+}
+
+save_ech_conf() {
+    mkdir -p "$PERSIST_DIR"
+    cat << ECH_EOF > "$ECH_CONF_FILE"
+ECH_ENABLE="${ECH_ENABLE}"
+ECH_CONFIG="${ECH_CONFIG}"
+ECH_EOF
+}
+
 get_obfs_summary() {
     if [ "$OBFS_ENABLE" = "1" ]; then
         if [ "$XPADDING_PLACEMENT" = "cookie" ] || [ "$XPADDING_PLACEMENT" = "query" ]; then
@@ -131,6 +158,24 @@ get_obfs_summary() {
         fi
     else
         echo "关闭 (默认 xPaddingBytes)"
+    fi
+}
+
+get_tunnel_mode() {
+    if [ -s "$MODE_FILE" ]; then
+        cat "$MODE_FILE"
+    else
+        echo "1"
+    fi
+}
+
+get_xhttp_mode() {
+    if [ -s "$XHTTP_MODE_FILE" ]; then
+        cat "$XHTTP_MODE_FILE"
+    elif [ -f "${PERSIST_DIR}/vless.link" ]; then
+        grep -oE 'mode=[^&#]+' "${PERSIST_DIR}/vless.link" | head -n 1 | cut -d= -f2 || echo "packet-up"
+    else
+        echo "stream-one"
     fi
 }
 
@@ -150,6 +195,69 @@ restart_xray() {
     else
         killall -9 xray >/dev/null 2>&1 || true
         GOMEMLIMIT=35MiB GOGC=20 nohup /usr/local/bin/xray run -c "$XRAY_CONF" >/dev/null 2>&1 &
+    fi
+}
+
+# 重写并重启 cloudflared 服务（用于切换固定/临时隧道）
+apply_cloudflared_service() {
+    CF_RUN_ARGS="$1"
+    CF_BIN=$(command -v cloudflared || echo "/usr/local/bin/cloudflared")
+
+    if command -v rc-service >/dev/null 2>&1; then
+        rc-service cloudflared stop >/dev/null 2>&1 || true
+        rc-service cloudflared zap >/dev/null 2>&1 || true
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl stop cloudflared >/dev/null 2>&1 || true
+    fi
+    killall -9 cloudflared >/dev/null 2>&1 || true
+    rm -f /run/cloudflared.pid /run/openrc/started/cloudflared
+
+    if command -v rc-service >/dev/null 2>&1 && [ -d /etc/init.d ]; then
+        mkdir -p /run/openrc
+        touch /run/openrc/softlevel
+        cat << OPENRC_CF > /etc/init.d/cloudflared
+#!/sbin/openrc-run
+name="cloudflared"
+command="${CF_BIN}"
+command_args="${CF_RUN_ARGS}"
+command_background="yes"
+pidfile="/run/cloudflared.pid"
+rc_ulimit="-n 65535"
+
+export GOMEMLIMIT=30MiB
+export GOGC=20
+
+depend() { need net; }
+OPENRC_CF
+        chmod +x /etc/init.d/cloudflared
+        rc-service cloudflared start >/dev/null 2>&1 || true
+    elif command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+        cat << SYS_CF > /etc/systemd/system/cloudflared.service
+[Unit]
+Description=Cloudflare Argo Tunnel (Lite Single-Connection)
+After=network.target
+
+[Service]
+Type=simple
+LimitNOFILE=65535
+Environment="GOMEMLIMIT=30MiB"
+Environment="GOGC=20"
+ExecStart=${CF_BIN} ${CF_RUN_ARGS}
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+SYS_CF
+        systemctl daemon-reload
+        systemctl start cloudflared >/dev/null 2>&1 || true
+    fi
+
+    sleep 2
+    if ! is_alive "cloudflared"; then
+        GOMEMLIMIT=30MiB GOGC=20 nohup ${CF_BIN} ${CF_RUN_ARGS} >/dev/null 2>&1 &
+        sleep 1
     fi
 }
 
@@ -176,115 +284,118 @@ install_node() {
 }
 
 show_links() {
-    load_obfs_conf
-    X_STAT="❌ 未运行"; is_alive "xray" && X_STAT="✅ 运行中"
-    C_STAT="❌ 未运行"; is_alive "cloudflared" && C_STAT="✅ 运行中"
+load_obfs_conf
+load_ech_conf
+CUR_TUNNEL_MODE=$(get_tunnel_mode)
+CUR_XHTTP_MODE=$(get_xhttp_mode)
+X_STAT="❌ 未运行"; is_alive "xray" && X_STAT="✅ 运行中"
+C_STAT="❌ 未运行"; is_alive "cloudflared" && C_STAT="✅ 运行中"
+T_STAT="固定隧道"; [ "$CUR_TUNNEL_MODE" = "2" ] && T_STAT="临时隧道 (仅支持 packet-up)"
 
-    echo "Xray 状态        : ${X_STAT}"
-    echo "Cloudflared 状态 : ${C_STAT}"
-    echo "XPadding Obfs    : $(get_obfs_summary)"
-    if [ "$LEGACY_DETECTED" = "1" ] && [ -f "$XRAY_CONF" ]; then
-        printf "\033[1;33mℹ️  检测到旧版配置（尚未生成 obfs.conf），可执行 [4] 一键升级并持久化。\033[0m\n"
-    fi
+echo "Xray 状态: ${X_STAT}"
+echo "Cloudflared 状态: ${C_STAT}"
+echo "Argo 隧道模式: ${T_STAT}"
+echo "Argo XHTTP 模式: ${CUR_XHTTP_MODE}"
+echo "ECH 状态: $([ "$ECH_ENABLE" = "1" ] && echo "开启 (${ECH_CONFIG})" || echo "关闭")"
+echo "XPadding Obfs: $(get_obfs_summary)"
+if [ "$LEGACY_DETECTED" = "1" ] && [ -f "$XRAY_CONF" ]; then
+printf "\033[1;33mℹ️ 检测到旧版配置（尚未生成 obfs.conf），可执行 [4] 一键升级并持久化。\033[0m\n"
+fi
 
-    if [ -f "${PERSIST_DIR}/uuid" ]; then
-        echo "当前 UUID        : $(cat "${PERSIST_DIR}/uuid")"
-    fi
-    if [ -f "${PERSIST_DIR}/path" ]; then
-        echo "当前 Path        : $(cat "${PERSIST_DIR}/path")"
-    fi
-    echo "--------------------------------------------------"
+if [ -f "${PERSIST_DIR}/uuid" ]; then
+echo "当前 UUID: $(cat "${PERSIST_DIR}/uuid")"
+fi
+if [ -f "${PERSIST_DIR}/path" ]; then
+echo "当前 Path: $(cat "${PERSIST_DIR}/path")"
+fi
+echo "--------------------------------------------------"
 
-    FOUND=0
-    if [ -f "${PERSIST_DIR}/vless.link" ]; then
-        echo "【Argo XHTTP 节点】"
-        cat "${PERSIST_DIR}/vless.link"
-        echo ""
-        FOUND=1
-    fi
-    if [ -f "${PERSIST_DIR}/socks.link" ]; then
-        echo "【SOCKS5 节点】"
-        cat "${PERSIST_DIR}/socks.link"
-        echo ""
-        FOUND=1
-    fi
-    if [ -f "${PERSIST_DIR}/reality.link" ]; then
-        echo "【Reality XHTTP 节点】"
-        cat "${PERSIST_DIR}/reality.link"
-        echo ""
-        FOUND=1
-    fi
+FOUND=0
+if [ -f "${PERSIST_DIR}/vless.link" ]; then
+echo ""
+cat "${PERSIST_DIR}/vless.link"
+echo ""
+FOUND=1
+fi
+if [ -f "${PERSIST_DIR}/socks.link" ]; then
+echo ""
+cat "${PERSIST_DIR}/socks.link"
+echo ""
+FOUND=1
+fi
+if [ -f "${PERSIST_DIR}/reality.link" ]; then
+echo ""
+cat "${PERSIST_DIR}/reality.link"
+echo ""
+FOUND=1
+fi
 
-    if [ "$FOUND" -eq 0 ]; then
-        echo "⚠️ 未找到节点链接文件，请先执行 [1] 安装节点。"
-    fi
+if [ "$FOUND" -eq 0 ]; then
+echo "⚠️ 未找到节点链接文件，请先执行 [1] 安装节点。"
+fi
 }
 
 view_nodes() {
-    clear 2>/dev/null || true
-    echo "=================================================="
-    echo "              [2] 当前节点链接与状态"
-    echo "=================================================="
-    show_links
+clear 2>/dev/null || true
+echo "=================================================="
+echo " [2] 当前节点链接与状态"
+echo "=================================================="
+show_links
 }
 
 change_uuid_path() {
-    clear 2>/dev/null || true
-    echo "=================================================="
-    echo "             [3] 更换随机 UUID 和 Path"
-    echo "=================================================="
-    if [ ! -f "$XRAY_CONF" ] || [ ! -f "${PERSIST_DIR}/uuid" ] || [ ! -f "${PERSIST_DIR}/path" ]; then
-        echo "❌ 未检测到已安装的节点配置，请先执行 [1] 安装节点。"
-        return
-    fi
+clear 2>/dev/null || true
+echo "=================================================="
+echo " [3] 更换随机 UUID 和 Path"
+echo "=================================================="
+if [ ! -f "$XRAY_CONF" ] || [ ! -f "${PERSIST_DIR}/uuid" ] || [ ! -f "${PERSIST_DIR}/path" ]; then
+echo "❌ 未检测到已安装的节点配置，请先执行 [1] 安装节点。"
+return
+fi
 
-    OLD_UUID=$(cat "${PERSIST_DIR}/uuid")
-    OLD_PATH=$(cat "${PERSIST_DIR}/path")
-    echo "当前 UUID : ${OLD_UUID}"
-    echo "当前 Path : ${OLD_PATH}"
-    echo "--------------------------------------------------"
-    printf "⚠️ 确认更换为新的随机 UUID 和 Path？（旧节点将失效）[y/N] (回车取消): "
-    read -r CHG_CONFIRM < /dev/tty
-    if [ "$CHG_CONFIRM" != "y" ] && [ "$CHG_CONFIRM" != "Y" ]; then
-        echo "已取消更换。"
-        return
-    fi
+OLD_UUID=$(cat "${PERSIST_DIR}/uuid")
+OLD_PATH=$(cat "${PERSIST_DIR}/path")
+echo "当前 UUID: ${OLD_UUID}"
+echo "当前 Path: ${OLD_PATH}"
+echo "--------------------------------------------------"
+printf "⚠️ 确认更换为新的随机 UUID 和 Path？（旧节点将失效）[y/N] (回车取消): "
+read -r CHG_CONFIRM < /dev/tty
+if [ "$CHG_CONFIRM" != "y" ] && [ "$CHG_CONFIRM" != "Y" ]; then
+echo "已取消更换。"
+return
+fi
 
-    NEW_UUID=$(/usr/local/bin/xray uuid)
-    NEW_PATH="/$(openssl rand -hex 6)"
+NEW_UUID=$(/usr/local/bin/xray uuid)
+NEW_PATH="/$(openssl rand -hex 6)"
 
-    if [ -z "$NEW_UUID" ] || [ -z "$NEW_PATH" ]; then
-        echo "❌ 生成新 UUID 或 Path 失败，请检查 xray 和 openssl。"
-        return
-    fi
+if [ -z "$NEW_UUID" ] || [ -z "$NEW_PATH" ]; then
+echo "❌ 生成新 UUID 或 Path 失败，请检查 xray 和 openssl。"
+return
+fi
 
-    OLD_ENC_PATH="%2F$(echo "$OLD_PATH" | sed 's/^\///')"
-    NEW_ENC_PATH="%2F$(echo "$NEW_PATH" | sed 's/^\///')"
+OLD_ENC_PATH="%2F$(echo "$OLD_PATH" | sed 's/^\///')"
+NEW_ENC_PATH="%2F$(echo "$NEW_PATH" | sed 's/^\///')"
 
-    # 1. 更新持久化文件
-    printf "%s" "$NEW_UUID" > "${PERSIST_DIR}/uuid"
-    printf "%s" "$NEW_PATH" > "${PERSIST_DIR}/path"
+printf "%s" "$NEW_UUID" > "${PERSIST_DIR}/uuid"
+printf "%s" "$NEW_PATH" > "${PERSIST_DIR}/path"
 
-    # 2. 更新 Xray 配置文件
-    sed -i "s|${OLD_UUID}|${NEW_UUID}|g" "$XRAY_CONF"
-    sed -i "s|\"path\": \"${OLD_PATH}\"|\"path\": \"${NEW_PATH}\"|g" "$XRAY_CONF"
+sed -i "s|${OLD_UUID}|${NEW_UUID}|g" "$XRAY_CONF"
+sed -i "s|\"path\": \"${OLD_PATH}\"|\"path\": \"${NEW_PATH}\"|g" "$XRAY_CONF"
 
-    # 3. 同步更新节点链接文件
-    for f in "${PERSIST_DIR}/vless.link" "${PERSIST_DIR}/reality.link"; do
-        if [ -f "$f" ]; then
-            sed -i "s|${OLD_UUID}|${NEW_UUID}|g" "$f"
-            sed -i "s|${OLD_ENC_PATH}|${NEW_ENC_PATH}|g" "$f"
-        fi
-    done
+for f in "${PERSIST_DIR}/vless.link" "${PERSIST_DIR}/reality.link"; do
+if [ -f "$f" ]; then
+sed -i "s|${OLD_UUID}|${NEW_UUID}|g" "$f"
+sed -i "s|${OLD_ENC_PATH}|${NEW_ENC_PATH}|g" "$f"
+fi
+done
 
-    # 4. 重启 Xray 生效
-    restart_xray
-    sleep 1
+restart_xray
+sleep 1
 
-    echo ""
-    echo "✅ UUID 与 Path 已更换并重启 Xray 生效！"
-    echo "--------------------------------------------------"
-    show_links
+echo ""
+echo "✅ UUID 与 Path 已更换并重启 Xray 生效！"
+echo "--------------------------------------------------"
+show_links
 }
 
 toggle_obfs() {
@@ -317,9 +428,7 @@ toggle_obfs() {
     OBFS_OPT="${OBFS_OPT:-1}"
 
     case "$OBFS_OPT" in
-        1)
-            OBFS_ENABLE="1"
-            ;;
+        1) OBFS_ENABLE="1" ;;
         2)
             OBFS_ENABLE="1"
             XPADDING_BYTES="$DEFAULT_XPADDING_BYTES"
@@ -352,23 +461,13 @@ toggle_obfs() {
             read -r IN_OBFS_METH < /dev/tty
             [ -n "$IN_OBFS_METH" ] && XPADDING_METHOD="$IN_OBFS_METH"
             ;;
-        4)
-            OBFS_ENABLE="0"
-            ;;
-        0)
-            echo "已取消操作。"
-            return
-            ;;
-        *)
-            echo "❌ 无效输入，已取消操作。"
-            return
-            ;;
+        4) OBFS_ENABLE="0" ;;
+        0) echo "已取消操作。"; return ;;
+        *) echo "❌ 无效输入，已取消操作。"; return ;;
     esac
 
-    # 1. 保存共享持久化配置
     save_obfs_conf
 
-    # 2. 更新 Xray 配置文件（兼容旧版缺少 xPaddingBytes 的情况，不影响 Reality）
     HAS_XPAD="0"
     grep -q '"xPaddingBytes":' "$XRAY_CONF" 2>/dev/null && HAS_XPAD="1"
 
@@ -400,15 +499,15 @@ toggle_obfs() {
             print_xpad()
             next
         }
-        has_xpad == "0" && /"mode":[[:space:]]*"packet-up"/ {
-            printf "          \"mode\": \"packet-up\",\n"
+        has_xpad == "0" && !inserted && /"mode":[[:space:]]*"(packet-up|auto)"/ {
+            print
             print_xpad()
+            inserted = 1
             next
         }
         { print }
     ' "$XRAY_CONF" > "$TMP_CONF" && mv -f "$TMP_CONF" "$XRAY_CONF"
 
-    # 3. 动态编码并更新 vless.link（兼容旧版缺少 extra= 及无 # 备注裸链接）
     if [ "$OBFS_ENABLE" = "1" ]; then
         if [ "$XPADDING_PLACEMENT" = "cookie" ] || [ "$XPADDING_PLACEMENT" = "query" ]; then
             OBFS_EXTRA_FIELDS="\"xPaddingObfsMode\":true,\"xPaddingKey\":\"${XPADDING_KEY}\",\"xPaddingPlacement\":\"${XPADDING_PLACEMENT}\",\"xPaddingMethod\":\"${XPADDING_METHOD}\""
@@ -429,7 +528,6 @@ toggle_obfs() {
         sed -i "s|$|\\&extra=${ENC_EXTRA}|g" "${PERSIST_DIR}/vless.link"
     fi
 
-    # 4. 重启 Xray 生效
     restart_xray
     sleep 1
 
@@ -440,10 +538,303 @@ toggle_obfs() {
     show_links
 }
 
+switch_xhttp_mode() {
+clear 2>/dev/null || true
+echo "=================================================="
+echo " [5] 切换 Argo XHTTP 模式 (stream-one/packet-up)"
+echo "=================================================="
+if [ ! -f "${PERSIST_DIR}/vless.link" ]; then
+echo "❌ 未检测到节点链接文件，请先执行 [1] 安装节点。"
+return
+fi
+
+# 防呆：临时隧道禁止切 stream-one
+CUR_TUNNEL_MODE=$(get_tunnel_mode)
+if [ "$CUR_TUNNEL_MODE" = "2" ]; then
+printf "\033[1;33m⚠️ 防呆拦截：当前为，Cloudflare 边缘限制仅支持 packet-up，无法切换为 stream-one！\033[0m\n"
+echo "💡 如需使用 stream-one，请先执行 [6] 切换为。"
+return
+fi
+
+CUR_MODE=$(get_xhttp_mode)
+echo "当前模式: ${CUR_MODE}"
+echo "--------------------------------------------------"
+echo " [1] stream-one (推荐，低延迟单连接双向流，需 H2 回源)"
+echo " [2] packet-up (高兼容，上行分包，同样支持 H2 回源)"
+echo " [0] 取消并返回"
+echo "--------------------------------------------------"
+printf "请选择 [0-2]: "
+read -r MODE_OPT < /dev/tty
+case "$MODE_OPT" in
+1) NEW_MODE="stream-one";;
+2) NEW_MODE="packet-up";;
+0|"") echo "已取消操作。"; return;;
+*) echo "❌ 无效输入，已取消操作。"; return;;
+esac
+
+printf "%s" "$NEW_MODE" > "$XHTTP_MODE_FILE"
+sed -i "s|mode=[^&#]*|mode=${NEW_MODE}|g" "${PERSIST_DIR}/vless.link"
+sed -i "s|#Argo-XHTTP-stream-one-|#Argo-XHTTP-${NEW_MODE}-|g; s|#Argo-XHTTP-packet-up-|#Argo-XHTTP-${NEW_MODE}-|g" "${PERSIST_DIR}/vless.link"
+
+echo ""
+echo "✅ 已切换为 ${NEW_MODE} 并持久化保存（无需重启服务端），请重新导入下方链接："
+echo "--------------------------------------------------"
+show_links
+}
+
+switch_tunnel_mode() {
+clear 2>/dev/null || true
+echo "=================================================="
+echo " [6] 切换隧道模式 (固定隧道 / 临时隧道)"
+echo "=================================================="
+if [ ! -f "$XRAY_CONF" ] || [ ! -f "${PERSIST_DIR}/vless.link" ]; then
+echo "❌ 未检测到已安装的节点配置，请先执行 [1] 安装节点。"
+return
+fi
+
+CUR_TUNNEL_MODE=$(get_tunnel_mode)
+ARGO_PORT=$(cat "$ARGO_PORT_FILE" 2>/dev/null || echo "8080")
+CUR_ADDR=$(cat "$ADDR_FILE" 2>/dev/null || true)
+SAVED_DOMAIN=$(cat "$DOMAIN_FILE" 2>/dev/null || true)
+SAVED_TOKEN=$(cat "$TOKEN_FILE" 2>/dev/null || true)
+
+echo "当前隧道模式: $([ "$CUR_TUNNEL_MODE" = "2" ] && echo "临时隧道" || echo "固定隧道 (${SAVED_DOMAIN})")"
+echo "--------------------------------------------------"
+echo " [1] 固定隧道 (绑定自有域名，支持 stream-one / packet-up)"
+echo " [2] 临时隧道 (免域名，自动申请 trycloudflare.com，强制锁定 packet-up)"
+echo " [0] 取消并返回"
+echo "--------------------------------------------------"
+printf "请选择 [0-2]: "
+read -r T_OPT < /dev/tty
+
+USING_CF_TOKEN="0"
+case "$T_OPT" in
+1)
+printf "💡 CF Tunnel 可自行前往 CF 官网设置 Token 及路由，或打开 \033[4;36mhttps://fscarmen.cloudflare.now.cc/\033[0m 获取 JSON Token\n"
+if [ -n "$SAVED_DOMAIN" ]; then
+printf "请输入固定隧道域名 (直接回车沿用 [${SAVED_DOMAIN}]): "
+read -r IN_DOM < /dev/tty
+CF_DOMAIN="${IN_DOM:-$SAVED_DOMAIN}"
+else
+CF_DOMAIN=""
+while [ -z "$CF_DOMAIN" ]; do
+printf "请输入固定隧道域名 (例如 tunnel.example.com): "
+read -r CF_DOMAIN < /dev/tty
+done
+fi
+printf "%s" "$CF_DOMAIN" > "$DOMAIN_FILE"
+
+if [ -n "$SAVED_TOKEN" ]; then
+TOK_PREVIEW=$(echo "$SAVED_TOKEN" | cut -c 1-28)
+echo "✅ 已有保存凭证: ${TOK_PREVIEW}..."
+printf "直接回车沿用现有凭证，或粘贴新 Token / JSON 覆盖: "
+read -r IN_TOK < /dev/tty
+CF_TOKEN="${IN_TOK:-$SAVED_TOKEN}"
+else
+CF_TOKEN=""
+while [ -z "$CF_TOKEN" ]; do
+printf "请输入 Argo 隧道 Token (eyJh...) 或 JSON: "
+read -r CF_TOKEN < /dev/tty
+done
+fi
+printf "%s" "$CF_TOKEN" > "$TOKEN_FILE"
+printf "1" > "$MODE_FILE"
+
+if echo "$CF_TOKEN" | grep -q '{'; then
+printf "%s" "$CF_TOKEN" > "${PERSIST_DIR}/tunnel.json"
+TUNNEL_ID=$(echo "$CF_TOKEN" | grep -oE '"TunnelID":[[:space:]]*"[^"]+"' | sed -E 's/.*"([^"]+)"/\1/')
+cat << YAML > "${PERSIST_DIR}/config.yml"
+tunnel: ${TUNNEL_ID}
+credentials-file: ${PERSIST_DIR}/tunnel.json
+protocol: http2
+ingress:
+- hostname: ${CF_DOMAIN}
+service: https://127.0.0.1:${ARGO_PORT}
+originRequest:
+noTLSVerify: true
+http2Origin: true
+- service: http_status:404
+YAML
+CF_RUN_ARGS="tunnel --no-autoupdate --protocol http2 --ha-connections 1 --config ${PERSIST_DIR}/config.yml run"
+else
+USING_CF_TOKEN="1"
+rm -f "${PERSIST_DIR}/config.yml" "${PERSIST_DIR}/tunnel.json"
+CF_RUN_ARGS="tunnel --no-autoupdate --protocol http2 --ha-connections 1 run --token ${CF_TOKEN}"
+fi
+
+echo "⏳ 正在切换并重启 cloudflared..."
+apply_cloudflared_service "$CF_RUN_ARGS"
+NEW_XHTTP_MODE=$(get_xhttp_mode)
+;;
+2)
+printf "2" > "$MODE_FILE"
+# 防呆：切到临时隧道强制锁定 packet-up
+NEW_XHTTP_MODE="packet-up"
+printf "%s" "$NEW_XHTTP_MODE" > "$XHTTP_MODE_FILE"
+echo "ℹ️ 临时隧道仅支持 packet-up，已自动锁定客户端模式为 packet-up。"
+
+rm -f /var/log/cloudflared.log "${PERSIST_DIR}/config.yml" "${PERSIST_DIR}/tunnel.json"
+CF_RUN_ARGS="tunnel --no-autoupdate --protocol http2 --ha-connections 1 --url https://127.0.0.1:${ARGO_PORT} --no-tls-verify --http2-origin --logfile /var/log/cloudflared.log"
+
+echo "⏳ 正在切换为临时隧道并等待 Cloudflare 分配域名 (约 3~10 秒)..."
+apply_cloudflared_service "$CF_RUN_ARGS"
+
+CF_DOMAIN=""
+for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+sleep 1
+if [ -f /var/log/cloudflared.log ]; then
+CF_DOMAIN=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /var/log/cloudflared.log | head -n 1 | sed 's/https:\/\///' || true)
+[ -n "$CF_DOMAIN" ] && break
+fi
+done
+if [ -z "$CF_DOMAIN" ]; then
+echo "⚠️ 未能自动获取到临时域名，请检查 /var/log/cloudflared.log！"
+return
+fi
+;;
+0|"") echo "已取消操作。"; return;;
+*) echo "❌ 无效输入，已取消操作。"; return;;
+esac
+
+FINAL_ADDR="${CUR_ADDR:-$CF_DOMAIN}"
+sed -i \
+-e "s|@[^?]*:443|@${FINAL_ADDR}:443|g" \
+-e "s|sni=[^&#]*|sni=${CF_DOMAIN}|g" \
+-e "s|host=[^&#]*|host=${CF_DOMAIN}|g" \
+-e "s|mode=[^&#]*|mode=${NEW_XHTTP_MODE}|g" \
+-e "s|#.*$|#Argo-XHTTP-${NEW_XHTTP_MODE}-${CF_DOMAIN}|g" \
+"${PERSIST_DIR}/vless.link"
+
+echo ""
+echo "✅ 隧道模式已切换并生效！新域名: ${CF_DOMAIN}"
+if [ "$USING_CF_TOKEN" = "1" ]; then
+printf "\033[1;33m⚠️ Token 托管提示：请务必确认 CF Zero Trust 后台 Service 为 HTTPS (127.0.0.1:${ARGO_PORT})，且已开启 [No TLS Verify] 与 [HTTP2 connection]！\033[0m\n"
+fi
+echo "--------------------------------------------------"
+show_links
+}
+
+config_ech() {
+    clear 2>/dev/null || true
+    echo "=================================================="
+    echo "            [7] 切换 / 自定义 ECH 配置"
+    echo "=================================================="
+    if [ ! -f "${PERSIST_DIR}/vless.link" ]; then
+        echo "❌ 未检测到节点链接文件，请先执行 [1] 安装节点。"
+        return
+    fi
+
+    load_ech_conf
+    echo "当前 ECH 状态: $([ "$ECH_ENABLE" = "1" ] && echo "开启 (${ECH_CONFIG})" || echo "关闭")"
+    echo "--------------------------------------------------"
+    echo "  [1] 开启 - 阿里 DoH (cloudflare-ech.com+https://223.5.5.5/dns-query)"
+    echo "  [2] 开启 - 腾讯 DoH (cloudflare-ech.com+https://doh.pub/dns-query)"
+    echo "  [3] 开启 - Quad9 DoH (cloudflare-ech.com+https://9.9.9.9/dns-query)"
+    echo "  [4] 开启 - AdGuard DoH (cloudflare-ech.com+https://dns.adguard-dns.com/dns-query)"
+    echo "  [5] 开启 - Cloudflare DoH (cloudflare-ech.com+https://1.1.1.1/dns-query)"
+    echo "  [6] 开启 - 自定义 ECH 配置字符串"
+    echo "  [7] 关闭 ECH"
+    echo "  [0] 取消并返回"
+    echo "--------------------------------------------------"
+    printf "请选择 [0-7]: "
+    read -r ECH_OPT < /dev/tty
+    case "$ECH_OPT" in
+        1) ECH_ENABLE="1"; ECH_CONFIG="cloudflare-ech.com+https://223.5.5.5/dns-query" ;;
+        2) ECH_ENABLE="1"; ECH_CONFIG="cloudflare-ech.com+https://doh.pub/dns-query" ;;
+        3) ECH_ENABLE="1"; ECH_CONFIG="cloudflare-ech.com+https://9.9.9.9/dns-query" ;;
+        4) ECH_ENABLE="1"; ECH_CONFIG="cloudflare-ech.com+https://dns.adguard-dns.com/dns-query" ;;
+        5) ECH_ENABLE="1"; ECH_CONFIG="cloudflare-ech.com+https://1.1.1.1/dns-query" ;;
+        6)
+            ECH_ENABLE="1"
+            printf "请输入自定义 ECH 字符串 (例如 cloudflare-ech.com+https://你的DoH/dns-query): "
+            read -r IN_ECH < /dev/tty
+            [ -n "$IN_ECH" ] && ECH_CONFIG="$IN_ECH"
+            ;;
+        7) ECH_ENABLE="0" ;;
+        0|"") echo "已取消操作。"; return ;;
+        *) echo "❌ 无效输入，已取消操作。"; return ;;
+    esac
+
+    save_ech_conf
+    if [ "$ECH_ENABLE" = "1" ]; then
+        ENC_ECH=$(url_encode "$ECH_CONFIG")
+        if grep -q 'ech=' "${PERSIST_DIR}/vless.link" 2>/dev/null; then
+            sed -i "s|ech=[^&#]*|ech=${ENC_ECH}|g" "${PERSIST_DIR}/vless.link"
+        elif grep -q 'alpn=h2' "${PERSIST_DIR}/vless.link" 2>/dev/null; then
+            sed -i "s|alpn=h2|alpn=h2\\&ech=${ENC_ECH}|g" "${PERSIST_DIR}/vless.link"
+        elif grep -q '#' "${PERSIST_DIR}/vless.link" 2>/dev/null; then
+            sed -i "s|#|\\&ech=${ENC_ECH}#|g" "${PERSIST_DIR}/vless.link"
+        else
+            sed -i "s|$|\\&ech=${ENC_ECH}|g" "${PERSIST_DIR}/vless.link"
+        fi
+    else
+        sed -i "s|&ech=[^&#]*||g" "${PERSIST_DIR}/vless.link"
+    fi
+
+    echo ""
+    echo "✅ ECH 配置已更新并持久化保存（无需重启服务端），请重新导入下方链接："
+    echo "--------------------------------------------------"
+    show_links
+}
+
+change_opt_addr() {
+    clear 2>/dev/null || true
+    echo "=================================================="
+    echo "             [8] 更换优选域名 / IP"
+    echo "=================================================="
+    if [ ! -f "${PERSIST_DIR}/vless.link" ]; then
+        echo "❌ 未检测到节点链接文件，请先执行 [1] 安装节点。"
+        return
+    fi
+
+    CUR_ADDR=$(cat "$ADDR_FILE" 2>/dev/null || true)
+    CF_DOM=$(grep -oE 'sni=[^&#]+' "${PERSIST_DIR}/vless.link" | head -n 1 | cut -d= -f2 || true)
+    [ -z "$CF_DOM" ] && CF_DOM=$(cat "$DOMAIN_FILE" 2>/dev/null || true)
+
+    echo "当前优选地址: ${CUR_ADDR:-未优选 (直连隧道域名 ${CF_DOM})}"
+    echo "--------------------------------------------------"
+    echo "  [0] 不优选，直接使用隧道域名本身 (${CF_DOM})"
+    echo "  [1] cloudflare.182682.xyz (推荐)"
+    echo "  [2] cf.090227.xyz"
+    echo "  [3] saas.sin.fan"
+    echo "  [4] cf.0sm.com"
+    echo "  [5] freeyx.cloudflare88.eu.org"
+    echo "  [6] 手动输入自定义优选域名或 IP"
+    echo "  [q] 取消并返回"
+    echo "--------------------------------------------------"
+    printf "请输入序号 [0-6 / q]: "
+    read -r OPT_CHOICE < /dev/tty
+
+    case "$OPT_CHOICE" in
+        0) NEW_ADDR="" ;;
+        1) NEW_ADDR="cloudflare.182682.xyz" ;;
+        2) NEW_ADDR="cf.090227.xyz" ;;
+        3) NEW_ADDR="saas.sin.fan" ;;
+        4) NEW_ADDR="cf.0sm.com" ;;
+        5) NEW_ADDR="freeyx.cloudflare88.eu.org" ;;
+        6)
+            printf "请输入自定义优选域名或 IP: "
+            read -r NEW_ADDR < /dev/tty
+            [ -z "$NEW_ADDR" ] && { echo "未输入，已取消。"; return; }
+            ;;
+        q|Q|"") echo "已取消操作。"; return ;;
+        *) echo "❌ 无效输入，已取消操作。"; return ;;
+    esac
+
+    printf "%s" "$NEW_ADDR" > "$ADDR_FILE"
+    FINAL_ADDR="${NEW_ADDR:-$CF_DOM}"
+    sed -i "s|@[^?]*:443|@${FINAL_ADDR}:443|g" "${PERSIST_DIR}/vless.link"
+
+    echo ""
+    echo "✅ 优选地址已更换为 ${FINAL_ADDR}（无需重启服务端），请重新导入下方链接："
+    echo "--------------------------------------------------"
+    show_links
+}
+
 uninstall_all() {
     clear 2>/dev/null || true
     echo "=================================================="
-    echo "            [5] 卸载 Xray 和 cloudflared"
+    echo "            [9] 卸载 Xray 和 cloudflared"
     echo "=================================================="
     echo "请选择卸载方式："
     echo "  [1] 卸载全部程序，但保留固化配置与 Token，方便下次重装直接取用 (默认)"
@@ -456,14 +847,8 @@ uninstall_all() {
 
     case "$UNINSTALL_CHOICE" in
         1|2) ;;
-        0)
-            echo "已取消卸载。"
-            return
-            ;;
-        *)
-            echo "❌ 无效输入，已取消卸载。"
-            return
-            ;;
+        0) echo "已取消卸载。"; return ;;
+        *) echo "❌ 无效输入，已取消卸载。"; return ;;
     esac
 
     if command -v rc-service >/dev/null 2>&1; then
@@ -505,10 +890,14 @@ while true; do
     echo "  2. 查看节点链接与状态"
     echo "  3. 更换随机 UUID 和 Path"
     echo "  4. 切换 / 自定义 Argo XPadding Obfs"
-    echo "  5. 卸载 Xray 和 cloudflared"
+    echo "  5. 切换 Argo XHTTP 模式 (stream-one / packet-up)"
+    echo "  6. 切换隧道模式 (固定隧道 / 临时隧道)"
+    echo "  7. 切换 / 自定义 ECH 配置"
+    echo "  8. 更换优选域名 / IP"
+    echo "  9. 卸载 Xray 和 cloudflared"
     echo "  0. 退出"
     echo "=================================================="
-    printf "请输入序号 [0-5]: "
+    printf "请输入序号 [0-9]: "
     read -r MENU_CHOICE < /dev/tty
 
     case "$MENU_CHOICE" in
@@ -516,10 +905,14 @@ while true; do
         2) view_nodes; pause_return ;;
         3) change_uuid_path; pause_return ;;
         4) toggle_obfs; pause_return ;;
-        5) uninstall_all; pause_return ;;
+        5) switch_xhttp_mode; pause_return ;;
+        6) switch_tunnel_mode; pause_return ;;
+        7) config_ech; pause_return ;;
+        8) change_opt_addr; pause_return ;;
+        9) uninstall_all; pause_return ;;
         0) exit 0 ;;
         *)
-            echo "❌ 无效输入，请输入 0-5。"
+            echo "❌ 无效输入，请输入 0-9。"
             sleep 1
             ;;
     esac
