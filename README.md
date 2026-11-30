@@ -116,7 +116,7 @@ Argo 回源固定为 **HTTPS（本地自签证书）+ HTTP/2**，按隧道方式
     "maxConnections": "1-3",
     "hMaxRequestTimes": "600-900",
     "hMaxReusableSecs": "1800-3000",
-    "hKeepAlivePeriod": -1
+    "hKeepAlivePeriod": 0
   }
 }
 ```
