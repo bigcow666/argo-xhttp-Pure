@@ -702,7 +702,7 @@ else
     echo "  [1] 开启并使用已有配置 (默认)"
     echo "  [2] 开启并恢复默认参数 (${DEFAULT_XPADDING_PLACEMENT} / ${DEFAULT_XPADDING_HEADER} / ${DEFAULT_XPADDING_METHOD})"
     echo "  [3] 开启并使用自定义修改参数"
-    echo "  [4] 关闭 Obfs (恢复默认 xPaddingBytes + maxConcurrency: 2-4)"
+    echo "  [4] 关闭 Obfs (恢复默认 xPaddingBytes + maxConcurrency: 1)"
     printf "请选择 [1-4] (直接回车默认 [1]): "
     read -r OBFS_MENU_CHOICE < /dev/tty
     OBFS_MENU_CHOICE="${OBFS_MENU_CHOICE:-1}"
@@ -1258,9 +1258,9 @@ fi
 
 FINAL_ADDR="${ADDR:-$CF_DOMAIN}"
 if [ "$OBFS_ENABLE" = "1" ]; then
-EXTRA_JSON="{\"xPaddingBytes\":\"${XPADDING_BYTES}\",${OBFS_EXTRA_FIELDS},\"xmux\":{\"maxConnections\":\"1-3\",\"hMaxRequestTimes\":\"600-900\",\"hMaxReusableSecs\":\"1800-3000\",\"hKeepAlivePeriod\":-1}}"
+EXTRA_JSON="{\"xPaddingBytes\":\"${XPADDING_BYTES}\",${OBFS_EXTRA_FIELDS},\"xmux\":{\"maxConcurrency\":\"1\",\"hMaxRequestTimes\":\"100-200\",\"hMaxReusableSecs\":\"30-60\",\"hKeepAlivePeriod\":-1}}"
 else
-EXTRA_JSON="{\"xPaddingBytes\":\"${XPADDING_BYTES}\",\"xmux\":{\"maxConcurrency\":\"2-4\",\"hMaxRequestTimes\":\"600-900\",\"hMaxReusableSecs\":\"1800-3000\",\"hKeepAlivePeriod\":-1}}"
+EXTRA_JSON="{\"xPaddingBytes\":\"${XPADDING_BYTES}\",\"xmux\":{\"maxConcurrency\":\"1\",\"hMaxRequestTimes\":\"100-200\",\"hMaxReusableSecs\":\"30-60\",\"hKeepAlivePeriod\":-1}}"
 fi
 EXTRA_PARAM="&extra=$(url_encode "$EXTRA_JSON")"
 

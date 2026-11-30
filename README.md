@@ -55,7 +55,7 @@ Argo 回源固定为 **HTTPS（本地自签证书）+ HTTP/2**，按隧道方式
 
 ### 1. 开启 `xPaddingObfsMode` 时
 
-**限制 `maxConnections`（默认推荐）：**
+**限制 `maxConcurrency`：**
 ```json
 {
   "xPaddingBytes": "100-1000",
@@ -64,26 +64,9 @@ Argo 回源固定为 **HTTPS（本地自签证书）+ HTTP/2**，按隧道方式
   "xPaddingPlacement": "header",
   "xPaddingMethod": "tokenish",
   "xmux": {
-    "maxConnections": "1-3",
-    "hMaxRequestTimes": "600-900",
-    "hMaxReusableSecs": "1800-3000",
-    "hKeepAlivePeriod": -1
-  }
-}
-```
-
-**限制 `maxConcurrency`（备用）：**
-```json
-{
-  "xPaddingBytes": "100-1000",
-  "xPaddingObfsMode": true,
-  "xPaddingHeader": "Cow-App-Context",
-  "xPaddingPlacement": "header",
-  "xPaddingMethod": "tokenish",
-  "xmux": {
-    "maxConcurrency": "2-4",
-    "hMaxRequestTimes": "600-900",
-    "hMaxReusableSecs": "1800-3000",
+    "maxConcurrency": "1",
+    "hMaxRequestTimes": "100-200",
+    "hMaxReusableSecs": "30-60",
     "hKeepAlivePeriod": -1
   }
 }
@@ -98,9 +81,9 @@ Argo 回源固定为 **HTTPS（本地自签证书）+ HTTP/2**，按隧道方式
 {
   "xPaddingBytes": "100-1000",
   "xmux": {
-    "maxConcurrency": "2-4",
-    "hMaxRequestTimes": "600-900",
-    "hMaxReusableSecs": "1800-3000",
+    "maxConcurrency": "1",
+    "hMaxRequestTimes": "100-200",
+    "hMaxReusableSecs": "30-60",
     "hKeepAlivePeriod": -1
   }
 }
