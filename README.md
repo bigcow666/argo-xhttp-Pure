@@ -65,9 +65,9 @@ Argo 回源固定为 **HTTPS（本地自签证书）+ HTTP/2**，按隧道方式
   "xPaddingMethod": "tokenish",
   "xmux": {
     "maxConnections": "1-3",
-    "hMaxRequestTimes": "100-200",
-    "hMaxReusableSecs": "30-60",
-    "hKeepAlivePeriod": 15
+    "hMaxRequestTimes": "600-900",
+    "hMaxReusableSecs": "1800-3000",
+    "hKeepAlivePeriod": -1
   }
 }
 ```
@@ -82,9 +82,9 @@ Argo 回源固定为 **HTTPS（本地自签证书）+ HTTP/2**，按隧道方式
   "xPaddingMethod": "tokenish",
   "xmux": {
     "maxConcurrency": "2-4",
-    "hMaxRequestTimes": "100-200",
-    "hMaxReusableSecs": "30-60",
-    "hKeepAlivePeriod": 15
+    "hMaxRequestTimes": "600-900",
+    "hMaxReusableSecs": "1800-3000",
+    "hKeepAlivePeriod": -1
   }
 }
 ```
@@ -99,9 +99,9 @@ Argo 回源固定为 **HTTPS（本地自签证书）+ HTTP/2**，按隧道方式
   "xPaddingBytes": "100-1000",
   "xmux": {
     "maxConcurrency": "2-4",
-    "hMaxRequestTimes": "100-200",
-    "hMaxReusableSecs": "30-60",
-    "hKeepAlivePeriod": 15
+    "hMaxRequestTimes": "600-900",
+    "hMaxReusableSecs": "1800-3000",
+    "hKeepAlivePeriod": -1
   }
 }
 ```
@@ -114,9 +114,9 @@ Argo 回源固定为 **HTTPS（本地自签证书）+ HTTP/2**，按隧道方式
   "xPaddingBytes": "100-1000",
   "xmux": {
     "maxConnections": "1-3",
-    "hMaxRequestTimes": "100-200",
-    "hMaxReusableSecs": "30-60",
-    "hKeepAlivePeriod": 15
+    "hMaxRequestTimes": "600-900",
+    "hMaxReusableSecs": "1800-3000",
+    "hKeepAlivePeriod": -1
   }
 }
 ```
@@ -135,7 +135,7 @@ Argo 回源固定为 **HTTPS（本地自签证书）+ HTTP/2**，按隧道方式
 
 ---
 
-**已安装 3x-ui 的情况下**，不用一键脚本，可用下面命令手动搭建：
+## 已安装 3x-ui 的情况下，不用一键脚本，可用下面命令手动搭建：
 
 #XHTTP #Argo #3xui #手动搭建
 ### 1. 自签证书
