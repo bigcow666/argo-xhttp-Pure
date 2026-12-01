@@ -65,9 +65,9 @@ Argo 回源固定为 **HTTPS（本地自签证书）+ HTTP/2**，按隧道方式
   "xPaddingMethod": "tokenish",
   "xmux": {
     "maxConcurrency": "1",
-    "hMaxRequestTimes": "100-200",
-    "hMaxReusableSecs": "30-60",
-    "hKeepAlivePeriod": -1
+    "hMaxRequestTimes": "600-900",
+    "hMaxReusableSecs": "1800-3000",
+    "hKeepAlivePeriod": 0
   }
 }
 ```
@@ -82,9 +82,9 @@ Argo 回源固定为 **HTTPS（本地自签证书）+ HTTP/2**，按隧道方式
   "xPaddingBytes": "100-1000",
   "xmux": {
     "maxConcurrency": "1",
-    "hMaxRequestTimes": "100-200",
-    "hMaxReusableSecs": "30-60",
-    "hKeepAlivePeriod": -1
+    "hMaxRequestTimes": "600-900",
+    "hMaxReusableSecs": "1800-3000",
+    "hKeepAlivePeriod": 0
   }
 }
 ```

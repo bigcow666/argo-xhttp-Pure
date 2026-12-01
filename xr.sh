@@ -592,9 +592,9 @@ toggle_obfs() {
         else
             OBFS_EXTRA_FIELDS="\"xPaddingObfsMode\":true,\"xPaddingHeader\":\"${XPADDING_HEADER}\",\"xPaddingPlacement\":\"${XPADDING_PLACEMENT}\",\"xPaddingMethod\":\"${XPADDING_METHOD}\""
         fi
-        EXTRA_JSON="{\"xPaddingBytes\":\"${XPADDING_BYTES}\",${OBFS_EXTRA_FIELDS},\"xmux\":{\"maxConcurrency\":\"1\",\"hMaxRequestTimes\":\"100-200\",\"hMaxReusableSecs\":\"30-60\",\"hKeepAlivePeriod\":-1}}"
+        EXTRA_JSON="{\"xPaddingBytes\":\"${XPADDING_BYTES}\",${OBFS_EXTRA_FIELDS},\"xmux\":{\"maxConcurrency\":\"1\",\"hMaxRequestTimes\":\"600-900\",\"hMaxReusableSecs\":\"1800-3000\",\"hKeepAlivePeriod\":0}}"
     else
-        EXTRA_JSON="{\"xPaddingBytes\":\"${XPADDING_BYTES}\",\"xmux\":{\"maxConcurrency\":\"1\",\"hMaxRequestTimes\":\"100-200\",\"hMaxReusableSecs\":\"30-60\",\"hKeepAlivePeriod\":-1}}"
+        EXTRA_JSON="{\"xPaddingBytes\":\"${XPADDING_BYTES}\",\"xmux\":{\"maxConcurrency\":\"1\",\"hMaxRequestTimes\":\"600-900\",\"hMaxReusableSecs\":\"1800-3000\",\"hKeepAlivePeriod\":0}}"
     fi
     ENC_EXTRA=$(url_encode "$EXTRA_JSON")
 
