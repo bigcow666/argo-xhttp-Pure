@@ -43,6 +43,7 @@ Argo 回源固定为 **HTTPS（本地自签证书）+ HTTP/2**，按隧道方式
 
 - **临时隧道仅支持 `packet-up`**：受 Cloudflare 边缘限制，选临时隧道时脚本会自动锁定 `packet-up`；`xr` 菜单 [6] 在临时隧道下也会拦截切换 `stream-one`。想用 `stream-one` 请使用固定隧道。
 - **`stream-one` 依赖 H2 回源**：Token 托管模式下务必确认后台已开启 **HTTP2 connection**，否则 `stream-one` 不通（可先切 `packet-up` 验证其余配置是否正常）。
+- **stream 模式需域名开启 gRPC**：使用 `stream-one` / `stream-up` 时，需在 CF 控制台进入隧道所用域名 -> **Network**，打开 **gRPC** 开关；不开的话长流过不了隧道、只有 `packet-up` 能用。
 - **改完要重新导入链接**：切换 XHTTP 模式、ECH 或 XPadding Obfs 后，必须把新生成的节点链接重新导入客户端才生效。
 - **更新方式**：已安装后输入 `xr` 打开管理菜单，选 [2] 即可一键更新并沿用全部配置重新部署（免回车）；首次安装请用 [1] 交互式安装。
 - **直连端口放行**：可选的 SOCKS5（TCP/UDP）与 Reality（TCP）为直连入站，需在防火墙 / 安全组放行对应端口；Argo 节点本身不需要放行任何端口。
@@ -143,6 +144,7 @@ cloudflared --protocol http2 service install "$TOKEN"
 ### 4. CF 后台
 * **路由**：隧道域名 → 协议 `https`，地址 `127.0.0.1:8080`
 * **TLS**：开 `No TLS Verify` + `HTTP2 connection`
+* **gRPC**：域名 -> **Network**，打开 **gRPC** 开关（用 `stream-one` 时必须开，不开只有 `packet-up` 能用）
 ### 5. 客户端
 * 地址改优选 IP/域名，端口 `443`，TLS，SNI 填隧道域名
 * Mode：`packet-up` 或 `stream-one`
